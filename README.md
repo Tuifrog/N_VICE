@@ -1,6 +1,6 @@
 # N_VICE
 
-Development preview 0.6.0-preview.29. Unofficial fork of JAXE. Licensed under GPL-3.0-or-later; see LICENSE, README.upstream.md and third-party notices. Use synthetic or authorized workloads. Historical development reports remain in prior source archives.
+Development preview 0.6.0-preview.31. Unofficial fork of JAXE. Licensed under GPL-3.0-or-later; see LICENSE, README.upstream.md and third-party notices. Use synthetic or authorized workloads. Historical development reports remain in prior source archives.
 
 ## Build (Windows x64 / MSVC)
 
@@ -11,7 +11,7 @@ powershell -ExecutionPolicy Bypass -File .\release\Build-N_VICE.ps1
 .\release\bin\N_VICE.exe opt-version
 ```
 
-Expected identity: `JAXE_OPT_VERSION=0.6.0-preview.29`. Launch `release/N_VICE Launcher.cmd`. The bundled runtime DLLs and shader snapshots originate from the user-supplied binary JAXE v2026.12.06.13 archive. The executable is built locally; the build helper copies newly built replacement shaders. Original artwork is retained in assets/TG.webp and release/N_VICE.ico. Third-party licenses apply; verify redistribution rights before publishing. No original executable, saves or optional mod menu are bundled.
+Expected identity: `JAXE_OPT_VERSION=0.6.0-preview.31`. Launch `release/N_VICE Launcher.cmd`. The bundled runtime DLLs and shader snapshots originate from the user-supplied binary JAXE v2026.12.06.13 archive. The executable is built locally; the build helper copies newly built replacement shaders. Original artwork is retained in assets/TG.webp and release/N_VICE.ico. Third-party licenses apply; verify redistribution rights before publishing. No original executable, saves or optional mod menu are bundled.
 
 ## Preview 15 — consolidated launcher and memory policy
 
@@ -87,3 +87,22 @@ powershell -ExecutionPolicy Bypass -File .\release\Build-N_VICE.ps1
 ```
 
 Then compare cold translation outputs on synthetic or authorized inputs, warm cache behavior and visual correctness/performance. Windows compilation and GPU performance remain unverified; no FPS increase claimed.
+
+## Preview 30–31 — typed shadow IR and exact early constant propagation
+
+This paired milestone adds an independently runnable **experimental** typed SSA shadow graph in `crates/jaxe-shader/examples/nte2/`, populated from the existing `ir::Program`. Every original SSA definition retains its register, type and origin. Ordinary scalar words and SCC are distinguished from vector and special-register words. Unclassified instructions retain opaque definitions; the original CFG and instructions stay in the legacy Program. The first whitelist covers MOV, NOT, AND, OR, XOR and logical shifts, with explicit SCC output and masked shift counts. No assumption about vector lanes, masks, memory, phi values or floating point is made.
+
+The worklist constant propagation pass creates an optimized graph, folds proven constants, and never changes the original graph. Unknowns, phi nodes and opaque expressions are not folded. It is not an emitted-DXIL optimizer yet. These files are outside the production translator/cache fingerprint inputs and are not invoked by the game. Preview 29's mechanical split remains subject to Windows validation; main remains Preview 28. The launcher and core identity are synchronized to Preview 31.
+
+Local validation (Windows):
+```powershell
+cargo test --locked --release --target x86_64-pc-windows-msvc -p jaxe-shader --example nte2-audit
+cargo test --locked --release --target x86_64-pc-windows-msvc -p jaxe-shader --lib
+cargo test --locked --release --target x86_64-pc-windows-msvc -p jaxe-gpu --lib shader_cache_compat::tests
+powershell -ExecutionPolicy Bypass -File .\release\Build-N_VICE.ps1
+```
+To inspect an authorized raw GFX10 binary (not a DXBC container), supply its actual wave size and VGPR count:
+```powershell
+cargo run --locked --release -p jaxe-shader --example nte2-audit -- shader.bin 32 32
+```
+The example reports classified values and constant folds without changing any cache or game data. The randomized Rust tests cover 20,480 bitwise/shift cases plus SCC, unknown/opaque/phi behavior, idempotence and decoder smoke tests. Rust compilation, test execution and GPU performance remain unverified. No FPS gain is claimed.
