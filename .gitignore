@@ -1,0 +1,10 @@
+/target
+**/*.rs.bk
+
+# Local runtime outputs and private data
+/release/bin/
+/release/data/
+/release/cache/
+/release/logs/
+/release/jaxe.ini
+/release/*.lnk

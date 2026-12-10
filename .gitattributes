@@ -1,0 +1,8 @@
+# The translated shader cache hashes these sources verbatim.
+# Keep cache keys stable across Git checkout settings.
+crates/jaxe-shader/src/**/*.rs text eol=lf
+crates/jaxe-gpu/src/shader_cache.rs text eol=lf
+
+# Historical fingerprint inputs and the guarded metadata source.
+crates/jaxe-gpu/src/compat/preview18/*.inc text eol=lf
+crates/jaxe-gpu/src/pipeline/native_metadata.rs text eol=lf
