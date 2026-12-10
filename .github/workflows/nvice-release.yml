@@ -1,0 +1,95 @@
+name: N_VICE Windows CI
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ['v0.6.0-preview.*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check toolchain and launcher syntax
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustc --version
+          if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain unavailable' }
+          $tokens = $null; $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'release/N_VICE.ps1').Path, [ref]$tokens, [ref]$errors)
+          if ($errors.Count) { throw ($errors | Out-String) }
+          $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $dxc = Get-ChildItem $sdk -Directory | Sort-Object Name -Descending | ForEach-Object { Join-Path $_.FullName 'x64\dxc.exe' } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $dxc) { throw 'DXC not found in Windows SDK' }
+          "DXC=$dxc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Build native core and replacement shaders
+        shell: powershell
+        run: .\release\Build-N_VICE.ps1
+      - name: Run core stability tests
+        shell: pwsh
+        run: |
+          cargo test --locked --release --target x86_64-pc-windows-msvc -p jaxe-gpu --lib opt_gpu_stability_tests
+          if ($LASTEXITCODE -ne 0) { throw 'Core stability tests failed' }
+      - name: Verify version and package update
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $probe = @(& .\release\bin\N_VICE.exe opt-version)
+          if ($LASTEXITCODE -ne 0) { throw 'Version probe failed' }
+          $versionLine = @($probe | Where-Object { $_ -match '^JAXE_OPT_VERSION=0\.6\.0-preview\.\d+$' })
+          if ($versionLine.Count -ne 1) { throw 'Unexpected version output' }
+          $version = $versionLine[0].Split('=')[1]
+          $launcher = Get-Content -LiteralPath release/N_VICE.ps1 -Raw
+          $match = [regex]::Match($launcher, '(?m)^\$OptLauncherVersion\s*=\s*''([^'']+)''')
+          if (-not $match.Success -or $match.Groups[1].Value -cne $version) { throw 'Launcher/core version mismatch' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") { throw 'Tag/core version mismatch' }
+          $stage = Join-Path $env:RUNNER_TEMP 'nvice-stage'
+          $dest = Join-Path $stage 'release'
+          $bin = Join-Path $dest 'bin'
+          New-Item -ItemType Directory -Force -Path $bin, 'dist' | Out-Null
+          foreach ($file in @('N_VICE.ps1','N_VICE Launcher.cmd','N_VICE.ico')) {
+            Copy-Item -LiteralPath (Join-Path 'release' $file) -Destination $dest
+          }
+          Copy-Item -LiteralPath 'release/bin/N_VICE.exe' -Destination $bin
+          Copy-Item -LiteralPath 'release/bin/shader-replace' -Destination $bin -Recurse
+          Copy-Item -LiteralPath LICENSE,README.md,README.upstream.md -Destination $stage
+          Compress-Archive -Path "$stage\*" -DestinationPath "dist/N_VICE_v${version}_core-update_windows-x64.zip"
+          git archive --format=zip --prefix=N_VICE/ --output="dist/N_VICE_v${version}_source.zip" HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Source archive failed' }
+          Get-ChildItem dist -Filter '*.zip' | Get-FileHash -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLowerInvariant())  $([IO.Path]::GetFileName($_.Path))" } | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nvice-windows-build
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  release-draft:
+    if: startsWith(github.ref, 'refs/tags/v0.6.0-preview.')
+    needs: build
+    runs-on: windows-2025
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: nvice-windows-build
+          path: dist
+      - name: Create draft prerelease for review
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $files = @(Get-ChildItem dist -File | ForEach-Object FullName)
+          if ($files.Count -ne 3) { throw 'Expected two ZIPs and SHA256SUMS' }
+          gh release create $env:GITHUB_REF_NAME @files --repo $env:GITHUB_REPOSITORY --verify-tag --draft --prerelease --title "N_VICE $env:GITHUB_REF_NAME" --notes 'Core update only: overlay on a compatible existing installation. External runtime DLLs are not included. Review redistribution rights and validate on Windows before publishing. CI does not establish GPU performance or visual correctness.'
+          if ($LASTEXITCODE -ne 0) { throw 'Release creation failed (check for an existing release)' }
