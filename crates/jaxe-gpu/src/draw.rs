@@ -1734,7 +1734,11 @@ impl EndpointCounts {
     }
 
     fn is_empty(&self) -> bool {
-        self.first().is_none()
+        match self {
+            Self::Empty => true,
+            Self::One { .. } => false,
+            Self::Many(map) => map.is_empty(),
+        }
     }
 }
 
@@ -3796,8 +3800,8 @@ impl State {
         // into the opening cutscene; with every frame it ran on). The pass
         // costs some 30 ms a frame this way.
         static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
-        let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
-        let whole = whole.get_or_insert_with(Default::default);
+        let mut whole_guard = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
+        let whole = whole_guard.get_or_insert_with(Default::default);
         for (shadow, from, to) in &spans {
             if shadow.unwatched() {
                 // By the copy's number: a copy made where one let go was
@@ -3832,7 +3836,9 @@ impl State {
                 "buffer views picked by index: those of the heap made ready"
             );
         }
-        // Release all snapshot references immediately, exactly as before.
+        // Preserve the original drop order: unlock the refresh bookkeeping
+        // before dropping any snapshot reference (which may release resources).
+        drop(whole_guard);
         // Keep only bounded CPU allocation capacity, not resource ownership.
         crate::host::Reuse::reuse(&mut spans);
         self.scratch.heap_spans = spans;
