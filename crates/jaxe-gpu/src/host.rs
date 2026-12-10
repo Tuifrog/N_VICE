@@ -22,6 +22,9 @@ use windows::core::{Interface, PCWSTR, w};
 use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 
+#[path = "opt_caption.rs"]
+mod opt_caption;
+
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
 pub(crate) fn pc_state(state: u32) -> u32 {
@@ -1037,7 +1040,14 @@ pub(crate) fn removal_context() -> String {
         STARTED.load(Ordering::Relaxed),
         FINISHED.load(Ordering::Relaxed),
     );
-    let trail = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
+    let trail = match TRAIL.try_lock() {
+        Ok(trail) => trail,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            text.push_str("; recent trail is locked");
+            return text;
+        }
+    };
     let _ = write!(text, "; the last {} things done, newest last:", trail.len());
     for (at, thread, what) in trail.iter() {
         let _ = write!(text, "\n  {:.1} ms before, thread {thread}: {what}", ms(*at));
@@ -1524,10 +1534,10 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             removed = true;
             text.push_str(&format!("; device removed: {e}"));
+            // Capture the lock-free fence snapshot and bounded DRED data
+            // before other removal reporting can wait for a contended lock.
+            host.opt_removal_summary();
             log_removal_context();
-            if dred_on() {
-                host.opt_removal_summary();
-            }
         }
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
@@ -1673,6 +1683,9 @@ fn create() -> windows::core::Result<Host> {
                 .unwrap_or(o1.WaveLaneCountMax);
             tracing::info!(lanes = max, "host device: shaders translated for waves of this many lanes");
             jaxe_shader::emit::set_host_max_wave(max);
+            tracing::info!(wave_ops = o1.WaveOps.as_bool(), min = o1.WaveLaneCountMin,
+                max_supported = o1.WaveLaneCountMax, selected = max,
+                "N_VICE_NTE_HOST_CAPABILITIES");
             tracing::info!(policy = "preview16-compatible", adaptive_wave32 = false,
                 shader_opt = jaxe_shader::emit::shader_opt(), "N_VICE_TRANSLATION_POLICY");
         }
@@ -1717,6 +1730,8 @@ fn create() -> windows::core::Result<Host> {
                 || options[1] == 0
         };
         jaxe_shader::emit::set_host_rdna2(rdna2);
+        tracing::info!(amd = is_amd, legacy_rdna2_heuristic = rdna2,
+            policy = "legacy-compatible; no new forced wave width", "N_VICE_NTE_GPU_POLICY");
         if is_amd {
             tracing::info!(
                 bvh_fences = jaxe_shader::emit::bvh_fences_enabled(),
@@ -2436,7 +2451,7 @@ fn record_twin_copy(
 /// the card stood in.
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("JAXE_D3D12_DRED").is_some())
+    *ON.get_or_init(|| std::env::var_os("JAXE_D3D12_DRED").is_some_and(|v| v != "0"))
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -9523,32 +9538,105 @@ impl Host {
     }
 
     fn opt_removal_summary(&self) {
-        // A minimal report usable even when no list references are available.
-        // Do not dereference breadcrumb/allocation lists here.
+        // Usable even from a failed fence wait, where the caller may hold
+        // submission locks and no HostList references are available.
         static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if REPORTED.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        for (name, fence, submitted) in [
+            ("graphics", &self.fences[crate::queues::GRAPHICS],
+                self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire)),
+            ("compute", &self.fences[crate::queues::COMPUTE],
+                self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire)),
+            ("copy", &self.copy_fence, self.copy_sent.load(Ordering::Acquire)),
+            ("tiles", &self.tiles_fence, self.tiles_sent.load(Ordering::Acquire)),
+        ] {
+            // SAFETY: a free-threaded fence query, never used to retire work here.
+            let completed = unsafe { fence.GetCompletedValue() };
+            tracing::error!(queue = name, submitted, completed,
+                removed_sentinel = completed == u64::MAX, "N_VICE_GPU_FAULT_QUEUE");
+        }
+        tracing::error!(started = STARTED.load(Ordering::Acquire),
+            finished = FINISHED.load(Ordering::Acquire),
+            dred_requested = dred_on(), "N_VICE_GPU_FAULT_SNAPSHOT");
+        if !dred_on() {
             return;
         }
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             tracing::warn!("JAXE_OPT_GPU_DRED_SUMMARY interface unavailable");
             return;
         };
-        // SAFETY: the same runtime-owned outputs used by removal_data.
+        // SAFETY: the DRED outputs and their linked lists are runtime-owned,
+        // valid while the removed device lives. Limit all walks and only
+        // inspect history entries inside the reported count.
         unsafe {
             match dred.GetPageFaultAllocationOutput1() {
-                Ok(fault) => tracing::error!(
-                    page_fault_va = fault.PageFaultVA,
-                    has_live_allocations = !fault.pHeadExistingAllocationNode.is_null(),
-                    has_freed_allocations = !fault.pHeadRecentFreedAllocationNode.is_null(),
-                    "JAXE_OPT_GPU_DRED_PAGE_FAULT"
-                ),
+                Ok(fault) => {
+                    tracing::error!(
+                        page_fault_va = fault.PageFaultVA,
+                        has_live_allocations = !fault.pHeadExistingAllocationNode.is_null(),
+                        has_freed_allocations = !fault.pHeadRecentFreedAllocationNode.is_null(),
+                        "JAXE_OPT_GPU_DRED_PAGE_FAULT"
+                    );
+                    if fault.PageFaultVA != 0 {
+                        for (kind, mut node) in [
+                            ("live", fault.pHeadExistingAllocationNode),
+                            ("recently_freed", fault.pHeadRecentFreedAllocationNode),
+                        ] {
+                            for _ in 0..8 {
+                                let Some(n) = node.as_ref() else { break };
+                                let name = if n.ObjectNameW.is_null() { String::new() }
+                                    else { n.ObjectNameW.to_string().unwrap_or_default() };
+                                tracing::error!(kind, name = %name, allocation_type = n.AllocationType.0,
+                                    "N_VICE_GPU_FAULT_ALLOCATION");
+                                node = n.pNext;
+                            }
+                        }
+                    }
+                }
                 Err(e) => tracing::warn!(error = %e, "JAXE_OPT_GPU_DRED_PAGE_FAULT unavailable"),
             }
             match dred.GetAutoBreadcrumbsOutput() {
-                Ok(crumbs) => tracing::error!(
-                    has_breadcrumbs = !crumbs.pHeadAutoBreadcrumbNode.is_null(),
-                    "JAXE_OPT_GPU_DRED_SUMMARY"
-                ),
+                Ok(crumbs) => {
+                    let mut node = crumbs.pHeadAutoBreadcrumbNode;
+                    let mut scanned = 0usize;
+                    let mut incomplete = 0usize;
+                    while scanned < 256 {
+                        let Some(p) = node.as_ref() else { break };
+                        scanned += 1;
+                        node = p.pNext;
+                        let Some(done) = p.pLastBreadcrumbValue.as_ref().copied() else {
+                            continue;
+                        };
+                        if done >= p.BreadcrumbCount || p.pCommandHistory.is_null() {
+                            continue;
+                        }
+                        incomplete += 1;
+                        if incomplete > 32 { continue; }
+                        let queue = if p.pCommandQueueDebugNameW.is_null() { String::new() }
+                            else { p.pCommandQueueDebugNameW.to_string().unwrap_or_default() };
+                        let list = if p.pCommandListDebugNameW.is_null() { String::new() }
+                            else { p.pCommandListDebugNameW.to_string().unwrap_or_default() };
+                        // The next uncompleted operation is a lead, not proof
+                        // of the offending operation (GPU work overlaps).
+                        let op = (*p.pCommandHistory.add(done as usize)).0;
+                        tracing::error!(queue = %queue, list = %list, done,
+                            count = p.BreadcrumbCount, next_op = op,
+                            "N_VICE_GPU_FAULT_BREADCRUMB");
+                        let from = done.saturating_sub(4);
+                        let to = done.saturating_add(5).min(p.BreadcrumbCount);
+                        for i in from..to {
+                            let op = (*p.pCommandHistory.add(i as usize)).0;
+                            tracing::error!(index = i, op, next_uncompleted = i == done,
+                                "N_VICE_GPU_FAULT_HISTORY");
+                        }
+                    }
+                    tracing::error!(has_breadcrumbs = !crumbs.pHeadAutoBreadcrumbNode.is_null(),
+                        scanned, incomplete, scan_truncated = !node.is_null(),
+                        details_truncated = incomplete > 32,
+                        "JAXE_OPT_GPU_DRED_SUMMARY");
+                }
                 Err(e) => tracing::warn!(error = %e, "JAXE_OPT_GPU_DRED_SUMMARY unavailable"),
             }
         }
@@ -13188,6 +13276,12 @@ impl Host {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
+            // Install custom non-client painting on the window's own
+            // thread, using the same route as the borderless message.
+            if native_caption_enabled() && opt_caption::enabled() {
+                let posted = PostMessageW(Some(hwnd), WM_APP_CUSTOM_CAPTION, WPARAM(0), LPARAM(0));
+                tracing::info!(queued = posted.is_ok(), "N_VICE_CUSTOM_CAPTION_REQUEST");
+            }
             // Apply startup display mode (`JAXE_DISPLAY_MODE=borderless|fullscreen|windowed`)
             // asynchronously via PostMessageW to the window thread so we never deadlock the
             // Win32 message loop from the render thread (Issue #31 & Wine PR #23).
@@ -13984,8 +14078,17 @@ extern "system" fn window_proc(
 /// Private message posted from the render thread to switch `hwnd` to
 /// borderless fullscreen safely on its own Win32 message-loop thread.
 const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C;
+const WM_APP_CUSTOM_CAPTION: u32 = 0x8000 + 0x4D;
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    if message == WM_APP_CUSTOM_CAPTION {
+        if hwnd as usize != 0 && hwnd as usize == SHOWN_IN.load(Ordering::Acquire)
+            && native_caption_enabled() && opt_caption::enabled()
+        {
+            opt_caption::install(HWND(hwnd));
+        }
+        return true;
+    }
     // The startup display mode (`JAXE_DISPLAY_MODE`): borderless once, on the window's thread.
     if message == WM_APP_BORDERLESS {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
