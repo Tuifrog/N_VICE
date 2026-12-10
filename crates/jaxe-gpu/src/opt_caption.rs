@@ -5,7 +5,8 @@
 use std::{cell::Cell, ffi::c_void, ptr, sync::OnceLock};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_ALLOW_NCPAINT, DWMWA_NCRENDERING_POLICY,
+    DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMNCRP_USEWINDOWSTYLE,
+    DWMWA_ALLOW_NCPAINT, DWMWA_NCRENDERING_POLICY,
 };
 use windows::Win32::UI::WindowsAndMessaging::InternalGetWindowText;
 
@@ -256,7 +257,7 @@ pub(super) fn install(hwnd: HWND) {
             tracing::warn!("N_VICE_CUSTOM_CAPTION subclass unavailable; native fallback");
             return;
         }
-        let disabled = 2i32; // DWMNCRP_DISABLED: permit non-client GDI painting.
+        let disabled = DWMNCRP_DISABLED.0; // Permit non-client GDI painting.
         let allow = 1i32;
         let policy = DwmSetWindowAttribute(hwnd,DWMWA_NCRENDERING_POLICY,
             ptr::from_ref(&disabled).cast(),4);
@@ -268,7 +269,7 @@ pub(super) fn install(hwnd: HWND) {
             // Restore DWM rendering, rather than leaving a partly installed
             // frame if the window/DC or composition policy rejects it.
             RemoveWindowSubclass(raw,subclass,ID);
-            let normal = 0i32; // DWMNCRP_USEWINDOWSTYLE
+            let normal = DWMNCRP_USEWINDOWSTYLE.0;
             let _ = DwmSetWindowAttribute(hwnd,DWMWA_NCRENDERING_POLICY,ptr::from_ref(&normal).cast(),4);
             let disallow = 0i32;
             let _ = DwmSetWindowAttribute(hwnd,DWMWA_ALLOW_NCPAINT,ptr::from_ref(&disallow).cast(),4);
