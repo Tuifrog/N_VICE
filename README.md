@@ -1,6 +1,6 @@
 # N_VICE
 
-Development preview 0.6.0-preview.27. Unofficial fork of JAXE. Licensed under GPL-3.0-or-later; see LICENSE, README.upstream.md and third-party notices. Use synthetic or authorized workloads. Historical development reports remain in prior source archives.
+Development preview 0.6.0-preview.28. Unofficial fork of JAXE. Licensed under GPL-3.0-or-later; see LICENSE, README.upstream.md and third-party notices. Use synthetic or authorized workloads. Historical development reports remain in prior source archives.
 
 ## Build (Windows x64 / MSVC)
 
@@ -11,7 +11,7 @@ powershell -ExecutionPolicy Bypass -File .\release\Build-N_VICE.ps1
 .\release\bin\N_VICE.exe opt-version
 ```
 
-Expected identity: `JAXE_OPT_VERSION=0.6.0-preview.27`. Launch `release/N_VICE Launcher.cmd`. The bundled runtime DLLs and shader snapshots originate from the user-supplied binary JAXE v2026.12.06.13 archive. The executable is built locally; the build helper copies newly built replacement shaders. Original artwork is retained in assets/TG.webp and release/N_VICE.ico. Third-party licenses apply; verify redistribution rights before publishing. No original executable, saves or optional mod menu are bundled.
+Expected identity: `JAXE_OPT_VERSION=0.6.0-preview.28`. Launch `release/N_VICE Launcher.cmd`. The bundled runtime DLLs and shader snapshots originate from the user-supplied binary JAXE v2026.12.06.13 archive. The executable is built locally; the build helper copies newly built replacement shaders. Original artwork is retained in assets/TG.webp and release/N_VICE.ico. Third-party licenses apply; verify redistribution rights before publishing. No original executable, saves or optional mod menu are bundled.
 
 ## Preview 15 — consolidated launcher and memory policy
 
@@ -66,3 +66,7 @@ Small disjoint batches use stack locations and indices; larger/conflicting batch
 ## Preview 27 — descriptor preparation / counted endpoints
 
 Keep the common single distinct endpoint of a watched buffer span inline instead of allocating a B-tree node; promote to the original counted tree when more than one distinct endpoint is observed. Duplicate counts, minimum and maximum endpoints, missing-key behavior and refresh iteration order are preserved. Reuse bounded CPU snapshot capacity after each heap pass, dropping all snapshot resource references immediately; sum bytes while collecting spans. No changes to shader translation, fingerprints, descriptor resolution, GPU commands, barriers, refresh frequency, or quality settings. The existing CI stability filter now also includes the draw tests and two new endpoint tests (65,536 deterministic randomized operations compared against the original B-tree). Core and launcher identify Preview 27; UI remains 3.0. Windows CI and representative GPU measurements are required before publishing. No FPS improvement has yet been established.
+
+## Preview 28 — native caption and flat copy plan
+
+The game's own Win32 window uses native Windows 11 DWM graphite caption, light text and cyan perimeter border, with the N_VICE name followed by the existing title and real once-per-second metrics. Native buttons, DPI, dragging, resize and Alt+Enter handling are retained. Unsupported DWM attributes are nonfatal; `N_VICE_NATIVE_CAPTION=0` restores the original caption and disables the theme on next launch. This is a native color treatment, not a pixel-exact custom title-bar mockup. No new renderer or dependencies beyond the existing Windows bindings. Copy planning uses one contiguous retained-index vector and run-cut offsets, reusing bounded CPU vector capacity per thread. Original indices, discard decisions, run boundaries, submission order and fences are preserved. Existing differential tests compare runs against the tree reference; a new test exercises reuse, empty and conflicting batches. No shader/cache changes. Preview 27 changes are retained pending matched A/B testing. Windows compilation and actual display/performance validation required; no FPS increase claimed.

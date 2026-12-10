@@ -384,39 +384,60 @@ impl Spans {
 /// own: no two alias). A copy all of whose bytes later copies write is left
 /// out (those hold later bytes); a copy that writes a byte an earlier copy
 /// of the run writes begins the next run, which the queue runs after it.
-fn copy_runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
+#[derive(Default)]
+struct CopyPlan {
+    indices: Vec<usize>,
+    cuts: Vec<usize>,
+}
+
+impl CopyPlan {
+    fn runs(&self) -> impl Iterator<Item = &[usize]> + '_ {
+        self.cuts.iter().copied()
+            .chain(std::iter::once(self.indices.len()))
+            .scan(0usize, move |start, end| {
+                let run = &self.indices[*start..end];
+                *start = end;
+                Some(run)
+            })
+            .filter(|run| !run.is_empty())
+    }
+}
+
+fn copy_runs(copies: &[(usize, u64, u64)], mut plan: CopyPlan) -> CopyPlan {
+    plan.indices.clear();
+    plan.cuts.clear();
     let mut later: FastMap<usize, Spans> = FastMap::default();
-    let mut kept = vec![false; copies.len()];
     for (i, &(to, at, len)) in copies.iter().enumerate().rev() {
         let later = later.entry(to).or_default();
         if !later.covers(at, at + len) {
-            kept[i] = true;
+            plan.indices.push(i);
             later.add(at, at + len);
         }
     }
-    let mut runs: Vec<Vec<usize>> = Vec::new();
-    // The reverse pass is finished; reuse its allocation for the forward pass.
+    // The retained indices themselves replace the old boolean mask and
+    // per-run allocations. Preserve their original order and every cut.
+    plan.indices.reverse();
     let mut run = later;
     run.clear();
-    for (i, &(to, at, len)) in copies.iter().enumerate().filter(|(i, _)| kept[*i]) {
-        if runs.is_empty() {
-            runs.push(Vec::new());
-        }
-        // One table lookup on the common non-overlapping path. A conflict
-        // still cuts the run at precisely the same position as before.
+    for (pos, &i) in plan.indices.iter().enumerate() {
+        let (to, at, len) = copies[i];
         let spans = run.entry(to).or_default();
         if spans.meets(at, at + len) {
-            runs.push(Vec::new());
+            plan.cuts.push(pos);
             run.clear();
             run.entry(to).or_default().add(at, at + len);
         } else {
             spans.add(at, at + len);
         }
-        if let Some(last) = runs.last_mut() {
-            last.push(i);
-        }
     }
-    runs
+    plan
+}
+
+// Reuse only CPU index storage, never GPU objects. Taking the plan out
+// avoids holding a RefCell borrow through command recording.
+thread_local! {
+    static COPY_PLAN_SCRATCH: std::cell::RefCell<CopyPlan> =
+        std::cell::RefCell::new(CopyPlan::default());
 }
 
 /// The report's line of the copy queue, per frame: copies and
@@ -6400,7 +6421,12 @@ impl Host {
             &heap_places
         };
         let fast = opt && opt_copy_disjoint(places);
-        let runs = if fast { Vec::new() } else { copy_runs(places) };
+        let runs = if fast {
+            CopyPlan::default()
+        } else {
+            let scratch = COPY_PLAN_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+            copy_runs(places, scratch)
+        };
         let inline_run = [0usize, 1, 2, 3, 4, 5, 6, 7];
         let fast_run = &inline_run[..if fast { copies.len() } else { 0 }];
         let mut retained = 0u64;
@@ -6414,7 +6440,7 @@ impl Host {
             if fast { opt_copy_add(8, 1); }
         }
         let record_start = opt.then(std::time::Instant::now);
-        for run in std::iter::once(fast_run).filter(|r| !r.is_empty()).chain(runs.iter().map(Vec::as_slice)) {
+        for run in std::iter::once(fast_run).filter(|r| !r.is_empty()).chain(runs.runs()) {
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -6487,6 +6513,12 @@ impl Host {
             opt_copy_add(4, total_bytes.saturating_sub(kept_bytes));
             opt_copy_add(6, start.elapsed().as_micros() as u64);
             opt_copy_add(9, class_updates);
+        }
+        if !fast {
+            let mut runs = runs;
+            runs.indices.reuse();
+            runs.cuts.reuse();
+            COPY_PLAN_SCRATCH.with(|s| *s.borrow_mut() = runs);
         }
     }
 
@@ -12771,8 +12803,14 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | N_VICE {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
+        let metrics = format!(" | {fps:.0} FPS | {ms:.1} ms/frame | {draws:.0} draws/frame");
+        let mut text: Vec<u16> = if native_caption_enabled() {
+            "N_VICE | ".encode_utf16().chain(caption.iter().copied())
+                .chain(metrics.encode_utf16()).collect()
+        } else {
+            let original = format!(" | N_VICE {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+            caption.iter().copied().chain(original.encode_utf16()).collect()
+        };
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
         // which may not pump for a while), so a thread of ours does it and
@@ -12784,12 +12822,18 @@ impl Meter {
             let _ = std::thread::Builder::new()
                 .name("jaxe-caption".into())
                 .spawn(|| {
+                    let mut themed_hwnd = 0usize;
                     loop {
                         let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
                         match next {
                             // SAFETY: a window handle and a NUL-terminated text.
                             Some((hwnd, text)) => unsafe {
-                                let _ = SetWindowTextW(HWND(hwnd as *mut _), PCWSTR(text.as_ptr()));
+                                let window = HWND(hwnd as *mut _);
+                                if native_caption_enabled() && themed_hwnd != hwnd {
+                                    apply_native_caption(window);
+                                    themed_hwnd = hwnd;
+                                }
+                                let _ = SetWindowTextW(window, PCWSTR(text.as_ptr()));
                             },
                             None => std::thread::sleep(std::time::Duration::from_millis(100)),
                         }
@@ -13188,6 +13232,41 @@ impl Host {
                 opt_layout: None,
             })
         }
+    }
+}
+
+/// Theme only the OS-owned non-client frame. No custom hit testing, window
+/// styles, child surfaces, swap chain changes or additional render work.
+fn native_caption_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("N_VICE_NATIVE_CAPTION").as_deref() != Ok("0"))
+}
+
+/// Windows 11 supports caption, text and border colors; older systems or
+/// unsupported windows can reject these attributes harmlessly. Called by
+/// the existing caption worker, never on the presentation thread.
+fn apply_native_caption(hwnd: HWND) {
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
+        DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    };
+    // COLORREF is 0x00BBGGRR, not RGB byte order.
+    let dark: i32 = 1;
+    let graphite: u32 = 0x001b1510;
+    let text: u32 = 0x00efebe7;
+    let cyan: u32 = 0x00c99938;
+    // SAFETY: all attributes take pointers to four-byte scalar values, live
+    // for the duration of the call. No ownership of the window is taken.
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE,
+            std::ptr::from_ref(&dark).cast(), size_of::<i32>() as u32);
+        let caption = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR,
+            std::ptr::from_ref(&graphite).cast(), size_of::<u32>() as u32);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR,
+            std::ptr::from_ref(&text).cast(), size_of::<u32>() as u32);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR,
+            std::ptr::from_ref(&cyan).cast(), size_of::<u32>() as u32);
+        tracing::info!(applied = caption.is_ok(), "N_VICE_NATIVE_CAPTION");
     }
 }
 
@@ -14198,8 +14277,19 @@ mod opt_gpu_stability_tests {
                 seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
                 copies.push(((seed >> 32) as usize % 8, (seed >> 16) % 128, (seed >> 8) % 16));
             }
-            assert_eq!(copy_runs(&copies), reference(&copies));
+            assert_eq!(copy_runs(&copies, super::CopyPlan::default()).runs().map(|r| r.to_vec()).collect::<Vec<_>>(), reference(&copies));
         }
+    }
+
+    #[test]
+    fn opt_copy_plan_reuse_preserves_empty_and_conflicting_runs() {
+        let input = [(1, 0, 8), (1, 4, 8), (2, 0, 4)];
+        let plan = copy_runs(&input, super::CopyPlan::default());
+        assert_eq!(plan.runs().map(|r| r.to_vec()).collect::<Vec<_>>(), vec![vec![0], vec![1, 2]]);
+        let plan = copy_runs(&[], plan);
+        assert_eq!(plan.runs().count(), 0);
+        let plan = copy_runs(&[(1, 0, 4), (1, 0, 4)], plan);
+        assert_eq!(plan.runs().map(|r| r.to_vec()).collect::<Vec<_>>(), vec![vec![1]]);
     }
 
     #[test]
@@ -14220,7 +14310,7 @@ mod opt_gpu_stability_tests {
         ];
         for copies in examples {
             assert!(opt_copy_disjoint(copies));
-            assert_eq!(copy_runs(copies), vec![(0..copies.len()).collect::<Vec<_>>()]);
+            assert_eq!(copy_runs(copies, super::CopyPlan::default()).runs().map(|r| r.to_vec()).collect::<Vec<_>>(), vec![(0..copies.len()).collect::<Vec<_>>()]);
         }
         assert!(!opt_copy_disjoint(&[(1, 0, 4), (1, 3, 4)]));
         assert!(!opt_copy_disjoint(&[(1, u64::MAX, 1)]));
