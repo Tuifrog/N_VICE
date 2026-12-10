@@ -10,7 +10,7 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 $Root = $PSScriptRoot
 $Bin = Join-Path $Root 'bin'
 $Exe = Join-Path $Bin 'N_VICE.exe'
-$OptLauncherVersion = '0.6.0-preview.26'
+$OptLauncherVersion = '0.6.0-preview.27'
 $OptVersionUiRevision = '3.0-premium'
 $Ini = Join-Path $Root 'jaxe.ini'
 

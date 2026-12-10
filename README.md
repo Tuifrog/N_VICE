@@ -1,6 +1,6 @@
 # N_VICE
 
-Development preview 0.6.0-preview.26. Unofficial fork of JAXE. Licensed under GPL-3.0-or-later; see LICENSE, README.upstream.md and third-party notices. Use synthetic or authorized workloads. Historical development reports remain in prior source archives.
+Development preview 0.6.0-preview.27. Unofficial fork of JAXE. Licensed under GPL-3.0-or-later; see LICENSE, README.upstream.md and third-party notices. Use synthetic or authorized workloads. Historical development reports remain in prior source archives.
 
 ## Build (Windows x64 / MSVC)
 
@@ -11,7 +11,7 @@ powershell -ExecutionPolicy Bypass -File .\release\Build-N_VICE.ps1
 .\release\bin\N_VICE.exe opt-version
 ```
 
-Expected identity: `JAXE_OPT_VERSION=0.6.0-preview.26`. Launch `release/N_VICE Launcher.cmd`. The bundled runtime DLLs and shader snapshots originate from the user-supplied binary JAXE v2026.12.06.13 archive. The executable is built locally; the build helper copies newly built replacement shaders. Original artwork is retained in assets/TG.webp and release/N_VICE.ico. Third-party licenses apply; verify redistribution rights before publishing. No original executable, saves or optional mod menu are bundled.
+Expected identity: `JAXE_OPT_VERSION=0.6.0-preview.27`. Launch `release/N_VICE Launcher.cmd`. The bundled runtime DLLs and shader snapshots originate from the user-supplied binary JAXE v2026.12.06.13 archive. The executable is built locally; the build helper copies newly built replacement shaders. Original artwork is retained in assets/TG.webp and release/N_VICE.ico. Third-party licenses apply; verify redistribution rights before publishing. No original executable, saves or optional mod menu are bundled.
 
 ## Preview 15 — consolidated launcher and memory policy
 
@@ -62,3 +62,7 @@ Single-range copy tracking avoids tree allocation, the reverse-pass map is reuse
 ## Preview 26 -- copy planning and recording overhead
 
 Small disjoint batches use stack locations and indices; larger/conflicting batches retain the original planner and run boundaries. Copy destination and refresh-index maps use the existing pointer-key hasher, with one lookup per common non-conflicting insertion. Logical copy statistics accumulate while recording merged regions instead of rescanning the run; class totals still publish after submission. Input byte summation moves into planning, so compare combined plan and record CPU time rather than either alone. No changes to shader translation, cache keys, synchronization, GPU commands or launcher options. Windows build and controlled GPU tests pending.
+
+## Preview 27 — descriptor preparation / counted endpoints
+
+Keep the common single distinct endpoint of a watched buffer span inline instead of allocating a B-tree node; promote to the original counted tree when more than one distinct endpoint is observed. Duplicate counts, minimum and maximum endpoints, missing-key behavior and refresh iteration order are preserved. Reuse bounded CPU snapshot capacity after each heap pass, dropping all snapshot resource references immediately; sum bytes while collecting spans. No changes to shader translation, fingerprints, descriptor resolution, GPU commands, barriers, refresh frequency, or quality settings. The existing CI stability filter now also includes the draw tests and two new endpoint tests (65,536 deterministic randomized operations compared against the original B-tree). Core and launcher identify Preview 27; UI remains 3.0. Windows CI and representative GPU measurements are required before publishing. No FPS improvement has yet been established.

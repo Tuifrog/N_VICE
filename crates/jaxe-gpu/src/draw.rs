@@ -757,12 +757,14 @@ struct Scratch {
     /// Stage table fixups: reused only as CPU scratch, never cached views.
     viewed: Vec<(u32, ResourceType)>,
     twin_kinds: Vec<Option<ResourceType>>,
+    /// CPU snapshot of heap refresh spans, emptied after each pass.
+    heap_spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
 }
 
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, viewed, twin_kinds } = self;
+        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, viewed, twin_kinds, heap_spans } = self;
         values.reuse();
         made.reuse();
         addresses.reuse();
@@ -773,6 +775,7 @@ impl Scratch {
         selected.reuse();
         viewed.reuse();
         twin_kinds.reuse();
+        heap_spans.reuse();
     }
 }
 
@@ -1662,8 +1665,77 @@ struct Picks {
 /// they cover is from the lowest beginning to the highest end.
 struct Span {
     shadow: std::sync::Arc<crate::shadow::Shadow>,
-    from: std::collections::BTreeMap<u64, u32>,
-    to: std::collections::BTreeMap<u64, u32>,
+    from: EndpointCounts,
+    to: EndpointCounts,
+}
+
+/// Count distinct endpoints without a tree allocation while all views share
+/// one endpoint. Once promoted, retain the tree until the span is removed:
+/// alternating between one and two keys must not churn allocations.
+#[derive(Default)]
+enum EndpointCounts {
+    #[default]
+    Empty,
+    One { at: u64, count: u32 },
+    Many(std::collections::BTreeMap<u64, u32>),
+}
+
+impl EndpointCounts {
+    fn add(&mut self, key: u64) {
+        match self {
+            Self::Empty => *self = Self::One { at: key, count: 1 },
+            Self::One { at, count } if *at == key => *count += 1,
+            Self::One { at, count } => {
+                let mut map = std::collections::BTreeMap::new();
+                map.insert(*at, *count);
+                map.insert(key, 1);
+                *self = Self::Many(map);
+            }
+            Self::Many(map) => *map.entry(key).or_default() += 1,
+        }
+    }
+
+    fn remove(&mut self, key: u64) {
+        match self {
+            Self::Empty => {}
+            Self::One { at, count } if *at == key => {
+                *count -= 1;
+                if *count == 0 {
+                    *self = Self::Empty;
+                }
+            }
+            Self::One { .. } => {}
+            Self::Many(map) => {
+                if let std::collections::btree_map::Entry::Occupied(mut e) = map.entry(key) {
+                    if *e.get() == 1 {
+                        e.remove();
+                    } else {
+                        *e.get_mut() -= 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn first(&self) -> Option<u64> {
+        match self {
+            Self::Empty => None,
+            Self::One { at, .. } => Some(*at),
+            Self::Many(map) => map.first_key_value().map(|(&k, _)| k),
+        }
+    }
+
+    fn last(&self) -> Option<u64> {
+        match self {
+            Self::Empty => None,
+            Self::One { at, .. } => Some(*at),
+            Self::Many(map) => map.last_key_value().map(|(&k, _)| k),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.first().is_none()
+    }
 }
 
 impl Picks {
@@ -1676,12 +1748,7 @@ impl Picks {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             if let Some(span) = self.spans.get_mut(&key) {
                 for (ends, at) in [(&mut span.from, from), (&mut span.to, to)] {
-                    if let Some(n) = ends.get_mut(at) {
-                        *n -= 1;
-                        if *n == 0 {
-                            ends.remove(at);
-                        }
-                    }
+                    ends.remove(*at);
                 }
                 if span.from.is_empty() {
                     self.spans.remove(&key);
@@ -1708,8 +1775,8 @@ impl Picks {
                 from: Default::default(),
                 to: Default::default(),
             });
-            *span.from.entry(*from).or_default() += 1;
-            *span.to.entry(*to).or_default() += 1;
+            span.from.add(*from);
+            span.to.add(*to);
             self.views += 1;
         }
         self.by_watch.entry(picked.watch).or_default().insert(slot);
@@ -3711,13 +3778,16 @@ impl State {
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
-        let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = picks
-            .spans
-            .values()
-            .filter_map(|span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?)))
-            .collect();
+        let mut spans = std::mem::take(&mut self.scratch.heap_spans);
+        spans.clear();
+        let mut bytes = 0u64;
+        for span in picks.spans.values() {
+            if let (Some(from), Some(to)) = (span.from.first(), span.to.last()) {
+                bytes += to - from;
+                spans.push((span.shadow.clone(), from, to));
+            }
+        }
         drop(kept);
-        let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
         // Memory that is not write-watched is copied whole by every refresh.
         // It was once refreshed only every 120 frames (unmapped pages read
         // one by one cost 14 GB a frame in one run, before they were
@@ -3762,6 +3832,10 @@ impl State {
                 "buffer views picked by index: those of the heap made ready"
             );
         }
+        // Release all snapshot references immediately, exactly as before.
+        // Keep only bounded CPU allocation capacity, not resource ownership.
+        crate::host::Reuse::reuse(&mut spans);
+        self.scratch.heap_spans = spans;
         Some(gpu)
     }
 
@@ -7314,8 +7388,63 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 }
 
 #[cfg(test)]
-mod opt_command_tests {
-    use super::{joined, meets, table_entry_handle, fixed_eligible, same_viewport, same_rect};
+mod opt_gpu_stability_tests {
+    use super::{joined, meets, table_entry_handle, fixed_eligible, same_viewport, same_rect, EndpointCounts};
+
+    #[test]
+    fn opt_endpoint_single_key_and_promotion() {
+        let mut e = EndpointCounts::default();
+        e.add(42);
+        e.add(42);
+        assert!(matches!(&e, EndpointCounts::One { at: 42, count: 2 }));
+        e.remove(42);
+        assert_eq!((e.first(), e.last()), (Some(42), Some(42)));
+        e.add(12);
+        assert!(matches!(&e, EndpointCounts::Many(_)));
+        assert_eq!((e.first(), e.last()), (Some(12), Some(42)));
+        e.remove(12);
+        assert!(matches!(&e, EndpointCounts::Many(_)));
+        e.remove(42);
+        assert!(e.is_empty());
+        e.add(u64::MAX);
+        assert_eq!(e.last(), Some(u64::MAX));
+    }
+
+    #[test]
+    fn opt_endpoint_counts_match_tree_reference() {
+        let mut seed = 193u64;
+        for round in 0..128 {
+            let mut e = EndpointCounts::default();
+            let mut reference = std::collections::BTreeMap::<u64, u32>::new();
+            for i in 0..512 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let key = if round % 3 == 0 { 0 } else { (seed >> 32) % 64 };
+                if (seed >> 31) & 1 == 0 {
+                    e.add(key);
+                    *reference.entry(key).or_default() += 1;
+                } else {
+                    e.remove(key);
+                    if let Some(count) = reference.get_mut(&key) {
+                        *count -= 1;
+                        if *count == 0 {
+                            reference.remove(&key);
+                        }
+                    }
+                }
+                assert_eq!(e.first(), reference.keys().next().copied(), "round {round}, step {i}");
+                assert_eq!(e.last(), reference.keys().next_back().copied());
+                assert_eq!(e.is_empty(), reference.is_empty());
+                match &e {
+                    EndpointCounts::Empty => assert!(reference.is_empty()),
+                    EndpointCounts::One { at, count } => {
+                        assert_eq!(reference.len(), 1);
+                        assert_eq!(reference.get(at), Some(count));
+                    }
+                    EndpointCounts::Many(map) => assert_eq!(map, &reference),
+                }
+            }
+        }
+    }
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
     use windows::Win32::Foundation::RECT;
 
