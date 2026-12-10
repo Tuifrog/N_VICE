@@ -1,6 +1,6 @@
 # N_VICE
 
-Development preview 0.6.0-preview.28. Unofficial fork of JAXE. Licensed under GPL-3.0-or-later; see LICENSE, README.upstream.md and third-party notices. Use synthetic or authorized workloads. Historical development reports remain in prior source archives.
+Development preview 0.6.0-preview.29. Unofficial fork of JAXE. Licensed under GPL-3.0-or-later; see LICENSE, README.upstream.md and third-party notices. Use synthetic or authorized workloads. Historical development reports remain in prior source archives.
 
 ## Build (Windows x64 / MSVC)
 
@@ -11,7 +11,7 @@ powershell -ExecutionPolicy Bypass -File .\release\Build-N_VICE.ps1
 .\release\bin\N_VICE.exe opt-version
 ```
 
-Expected identity: `JAXE_OPT_VERSION=0.6.0-preview.28`. Launch `release/N_VICE Launcher.cmd`. The bundled runtime DLLs and shader snapshots originate from the user-supplied binary JAXE v2026.12.06.13 archive. The executable is built locally; the build helper copies newly built replacement shaders. Original artwork is retained in assets/TG.webp and release/N_VICE.ico. Third-party licenses apply; verify redistribution rights before publishing. No original executable, saves or optional mod menu are bundled.
+Expected identity: `JAXE_OPT_VERSION=0.6.0-preview.29`. Launch `release/N_VICE Launcher.cmd`. The bundled runtime DLLs and shader snapshots originate from the user-supplied binary JAXE v2026.12.06.13 archive. The executable is built locally; the build helper copies newly built replacement shaders. Original artwork is retained in assets/TG.webp and release/N_VICE.ico. Third-party licenses apply; verify redistribution rights before publishing. No original executable, saves or optional mod menu are bundled.
 
 ## Preview 15 — consolidated launcher and memory policy
 
@@ -70,3 +70,20 @@ Keep the common single distinct endpoint of a watched buffer span inline instead
 ## Preview 28 — native caption and flat copy plan
 
 The game's own Win32 window uses native Windows 11 DWM graphite caption, light text and cyan perimeter border, with the N_VICE name followed by the existing title and real once-per-second metrics. Native buttons, DPI, dragging, resize and Alt+Enter handling are retained. Unsupported DWM attributes are nonfatal; `N_VICE_NATIVE_CAPTION=0` restores the original caption and disables the theme on next launch. This is a native color treatment, not a pixel-exact custom title-bar mockup. No new renderer or dependencies beyond the existing Windows bindings. Copy planning uses one contiguous retained-index vector and run-cut offsets, reusing bounded CPU vector capacity per thread. Original indices, discard decisions, run boundaries, submission order and fences are preserved. Existing differential tests compare runs against the tree reference; a new test exercises reuse, empty and conflicting batches. No shader/cache changes. Preview 27 changes are retained pending matched A/B testing. Windows compilation and actual display/performance validation required; no FPS increase claimed.
+
+## Preview 29 — NTE 2.0 foundation (experimental branch)
+
+The 14,860-line DXIL lowerer is decomposed into 22 coherent source fragments, included in the original module scope. Method bodies, order, visibility and control flow are unchanged. The original 667,034 bytes reconstruct exactly (SHA-256 782f4cd485ecee05af6fde9fd77c4a9a0451fbe076ab94139685c70b8e566403). No new GPU execution optimization is enabled. The typed semantic IR and early optimizer remain subsequent milestones.
+
+The cache source mapping retains the previous lowerer input only if the reviewed wrapper and reconstructed original pass the length/FNV checks. Otherwise known fragments contribute to a new fingerprint and legacy compatibility is disabled. Keep the manifest synchronized when adding new includes; the new test checks it. No cache deletion, graphics settings or window changes. Main remains Preview 28 until validation.
+
+Required Windows validation:
+
+```powershell
+cargo test --locked --release --target x86_64-pc-windows-msvc -p jaxe-shader --lib
+cargo test --locked --release --target x86_64-pc-windows-msvc -p jaxe-gpu --lib shader_cache_compat::tests
+cargo test --locked --release --target x86_64-pc-windows-msvc -p jaxe-gpu --lib opt_gpu_stability_tests
+powershell -ExecutionPolicy Bypass -File .\release\Build-N_VICE.ps1
+```
+
+Then compare cold translation outputs on synthetic or authorized inputs, warm cache behavior and visual correctness/performance. Windows compilation and GPU performance remain unverified; no FPS increase claimed.

@@ -1,0 +1,371 @@
+impl<'a> Lower<'a> {
+    // ---- instructions ----
+    // ---- instructions ----
+
+    fn inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
+        let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
+        let offset = inst.machine.offset;
+        self.cur_inst = i;
+        let name = inst.name();
+        self.cur_site = (b, i);
+        self.local_ok = name.starts_with("s_bcnt1_i32_")
+            || name.starts_with("s_ff1_i32_")
+            || name.starts_with("v_mbcnt_");
+        self.mask_ok = match self.mask_data {
+            MaskData::Console => true,
+            MaskData::Host => {
+                name.starts_with("s_bcnt1_i32_")
+                    || name.starts_with("s_ff1_i32_")
+                    || name.starts_with("v_mbcnt_")
+                    || matches!(
+                        name,
+                        "s_cmp_eq_u32" | "s_cmp_lg_u32" | "s_cmp_eq_u64" | "s_cmp_lg_u64"
+                    )
+            }
+            // Mesh: only "do all lanes hold the first lane's value?" (`uniform_test`), which
+            // each host wave answers for itself.
+            MaskData::None => self.uniform_test(inst),
+        };
+        let effect = matches!(inst.fields, Fields::Exp { .. })
+            || matches!(inst.fields, Fields::Flat { .. }) && !name.starts_with("global_load_")
+            || name.contains("store")
+            || name.contains("atomic")
+            || name == "s_barrier"
+            || matches!(inst.fields, Fields::Ds { .. })
+                && !(name.starts_with("ds_read")
+                    || name.starts_with("ds_swizzle")
+                    || name.contains("permute"));
+        // Memory loads behind a branch a stripped form left out: skipped by a wave with no
+        // lane left (`gone`), runs of them together. Stores and atomics are held off by
+        // their guard; lane shuffles through the LDS instructions touch no memory.
+        let load = !self.left.is_empty()
+            && !effect
+            && match &inst.fields {
+                Fields::Smem { .. } | Fields::Buffer { .. } | Fields::Image { .. } => true,
+                Fields::Flat { .. } => name.starts_with("global_load_"),
+                Fields::Ds { .. } => name.starts_with("ds_read"),
+                _ => false,
+            };
+        let live = if load {
+            self.gone(b).map_err(|why| unsupported(offset, why))?.filter(|g| !g.ended).map(|g| g.live)
+        } else {
+            None
+        };
+        let mut lds_barrier = self.split_lds
+            && matches!(inst.fields, Fields::Ds { .. })
+            && !(name.starts_with("ds_swizzle") || name.contains("permute"))
+            && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]);
+        if lds_barrier {
+            // (not before a read where no write lies since they met, `lds_left_out`)
+            let left = self.lds_left.reads.contains(&(b, i));
+            self.lds_counts[usize::from(left)] += 1;
+            lds_barrier = !left;
+        }
+        if live.is_none() || lds_barrier {
+            self.close_span();
+        }
+        if lds_barrier {
+            // the two host waves of a console wave meet before each LDS access: what the other
+            // half wrote is visible, and what it still reads is not overwritten
+            self.meets.push(b);
+            let mode = self.s.m.i32(MEETING_MODE);
+            let void = self.s.t.void;
+            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        }
+        if let Some(live) = live {
+            // AMD BVH structure builder atomic ordering (ported from GPL-3.0 code;
+        // another GPL-3.0 project builder_fences): ensures leaf/node writes before an atomic are visible
+        // across threadgroups on AMD GPUs. Off by default on NVIDIA.
+        if (name.starts_with("buffer_atomic") || name.starts_with("global_atomic"))
+            && crate::spill::is_spilled(self.x.native)
+            && bvh_fences_enabled()
+        {
+            self.memory_fence();
+        }
+        let r = match &inst.fields {
+                Fields::Image { .. } if name.starts_with("image_bvh") => {
+                    self.spanned(inst, live, |l| l.bvh(inst, b, i)).map_err(|why| unsupported(offset, why))?;
+                    return Ok(());
+                }
+                Fields::Smem { .. } => self.spanned(inst, live, |l| l.smem(inst, (b, i))),
+                Fields::Image { .. } => self.spanned(inst, live, |l| l.image(inst, b, i)),
+                Fields::Buffer { .. } => self.spanned(inst, live, |l| l.buffer(inst, b, i)),
+                Fields::Ds { .. } => self.spanned(inst, live, |l| l.ds(inst, b, i)),
+                _ => self.spanned(inst, live, |l| l.flat(inst, b, i)),
+            };
+            if let Err(why) = r {
+                for &(_, v) in &inst.writes {
+                    self.vals.insert(v, Val::Missing(why));
+                    self.floats.remove(&v);
+                }
+            }
+            return Ok(());
+        }
+        if let Some(s) = super::sites::Synthetic::of(&inst.machine) {
+            return self.synthetic(inst, b, i, s).map_err(|why| unsupported(offset, why));
+        }
+        // AMD BVH structure builder atomic ordering (ported from GPL-3.0 code;
+        // another GPL-3.0 project builder_fences): ensures leaf/node writes before an atomic are visible
+        // across threadgroups on AMD GPUs. Off by default on NVIDIA.
+        if (name.starts_with("buffer_atomic") || name.starts_with("global_atomic"))
+            && crate::spill::is_spilled(self.x.native)
+            && bvh_fences_enabled()
+        {
+            self.memory_fence();
+        }
+        // (`JAXE_MESH_COUNTS=exact`: the output counts follow the block's first barrier)
+        let counts_here = name == "s_barrier"
+            && matches!(self.mesh_counts, Some((at, _)) if at == b)
+            && self.x.p.blocks[b].insts.iter().position(|i| i.name() == "s_barrier") == Some(i);
+        let r = match &inst.fields {
+            _ if self.made_of.evals.contains(&(b, i)) => self.make(inst, b, i),
+            Fields::Sop { .. } => self.sop(inst),
+            Fields::Sopp { imm } if name == "s_sendmsg" && *imm & 0xF == GS_ALLOC_REQ => self.mesh_request(inst),
+            Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
+            Fields::Sopp { .. } if name == "s_barrier" => {
+                // Thread-group sync with a shared-memory fence, and a UAV
+                // fence when the program writes UAVs (the waits before an
+                // s_barrier make those writes visible on the console).
+                // Every one waits for the group (bit 0). A wait that some
+                // thread of the group never reaches is undefined on the
+                // host, and NVIDIA's waits for every thread; the console's
+                // barrier is the wave's, and a wave that ended is not
+                // waited for.
+                let mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+                self.meets.push(b);
+                let mode = self.s.m.i32(mode);
+                let void = self.s.t.void;
+                self.s
+                    .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+                Ok(())
+            }
+            Fields::Sopp { .. } => Ok(()),
+            Fields::Smem { .. } => self.smem(inst, (b, i)),
+            Fields::Valu(_) if name.starts_with("v_interp_") => self.interp(inst, (b, i)),
+            Fields::Valu(_) => self.valu(inst, b, i),
+            Fields::Vintrp { .. } => self.interp(inst, (b, i)),
+            // The ray and node test. A failure is a refusal at once: an
+            // instruction without a side effect otherwise only stops the
+            // program where its results are needed, and two trace programs
+            // came out without their test that way.
+            Fields::Image { .. } if name.starts_with("image_bvh") => {
+                return self
+                    .bvh(inst, b, i)
+                    .map_err(|why| unsupported(offset, why));
+            }
+            Fields::Image { .. } => self.image(inst, b, i),
+            Fields::Buffer { .. } => self.buffer(inst, b, i),
+            Fields::Exp { .. } => self.export(b, i),
+            Fields::Ds { .. } => self.ds(inst, b, i),
+            Fields::Flat { .. } if name.starts_with("global_") => self.flat(inst, b, i),
+            Fields::Flat { .. } => Err("flat memory"),
+        };
+        if counts_here && r.is_ok() {
+            // a group barrier of its own, whatever became of the title's (left out, fences
+            // only, or waves ordered by other means): the request in shared memory is seen
+            let (mode, void) = (self.s.m.i32(1 | 8), self.s.t.void);
+            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+            self.mesh_counts_now();
+        }
+        match r {
+            Ok(()) => Ok(()),
+            Err(why) if effect => Err(unsupported(offset, why)),
+            Err(why) => {
+                for &(_, v) in &inst.writes {
+                    self.vals.insert(v, Val::Missing(why));
+                    self.floats.remove(&v);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// An instruction that makes a value of scalars ([`scalar_made`]): evaluated in every
+    /// lane, whatever EXEC, on the numbers its VGPR operands were made as. The result is the
+    /// same in every lane of the console wave (`made`); the register takes it in the lanes in
+    /// EXEC, which hold exactly those operands, and keeps its value in the others.
+    fn make(&mut self, inst: &'a Inst, b: usize, i: usize) -> Result<(), Why> {
+        let guard = self.guard(b, i)?;
+        let operands: Vec<u8> = match &inst.fields {
+            Fields::Valu(v) => v
+                .src
+                .iter()
+                .filter_map(|op| match *op {
+                    Operand::Vector { reg, .. } => Some(reg),
+                    _ => None,
+                })
+                .collect(),
+            Fields::Buffer { addr: Operand::Vector { reg, dwords }, offen, idxen, .. } if *offen || *idxen => {
+                (*reg..*reg + *dwords).collect()
+            }
+            Fields::Image { addr, .. } => addr
+                .iter()
+                .flat_map(|op| match *op {
+                    Operand::Vector { reg, dwords } => reg..reg + dwords,
+                    _ => 0..0,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut own = Vec::new();
+        for reg in operands {
+            if let Some(y) = inst.read(Reg::V(reg))
+                && let Some(&m) = self.made.get(&y)
+                && !own.iter().any(|o: &(Value, Option<Val>, Option<V>)| o.0 == y)
+            {
+                own.push((y, self.vals.insert(y, Val::I32(m)), self.floats.remove(&y)));
+            }
+        }
+        self.unguarded = true;
+        let r = match &inst.fields {
+            Fields::Valu(_) => self.valu(inst, b, i),
+            Fields::Image { .. } => self.image(inst, b, i),
+            _ => self.buffer(inst, b, i),
+        };
+        self.unguarded = false;
+        for (y, val, float) in own {
+            match val {
+                Some(val) => self.vals.insert(y, val),
+                None => self.vals.remove(&y),
+            };
+            match float {
+                Some(float) => self.floats.insert(y, float),
+                None => self.floats.remove(&y),
+            };
+        }
+        r?;
+        for &(reg, w) in &inst.writes {
+            let Some(&Val::I32(x)) = self.vals.get(&w) else {
+                return Err("a value made of scalars without a number");
+            };
+            self.made.insert(w, x);
+            if let Some(g) = guard {
+                let o = inst.read(reg);
+                let read = o.is_some_and(|o| self.read_phis.contains(&o));
+                let old = match o.map(|o| self.i32_of(o)) {
+                    Some(Ok(o)) => o,
+                    _ => self.s.m.i32(0),
+                };
+                // (keeping a join does not make it read, as in `write_placed`)
+                if let Some(o) = o.filter(|_| !read) {
+                    self.read_phis.remove(&o);
+                }
+                let v = self.s.m.select(self.cur, g, x, old);
+                self.vals.insert(w, Val::I32(v));
+                self.floats.remove(&w);
+            }
+        }
+        Ok(())
+    }
+
+    /// The two host waves of a console wave meet (a group barrier with a shared-memory
+    /// fence): LDS writes before are seen by reads after.
+    fn lds_meeting(&mut self) {
+        self.meets.push(self.cur_ir);
+        let mode = self.s.m.i32(MEETING_MODE);
+        let void = self.s.t.void;
+        self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+    }
+
+    /// UAV device memory fence (`dx.op.barrier` mode `2`): makes prior buffer
+    /// writes visible across all thread groups before subsequent accesses.
+    fn memory_fence(&mut self) {
+        let mode = self.s.m.i32(2);
+        let void = self.s.t.void;
+        self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+    }
+
+    /// Whether `v` is a register no program reads as a number: a descriptor dword without
+    /// a host value ([`Self::stale`]), a lane mask's dword (outside compute, where a ballot
+    /// gives the mask as data), or a join of only such values. Compiled code joins numbers
+    /// with numbers: where one of these meets numbers at a join, the register is dead on
+    /// that path (a variable set in one arm of a branch, its use behind a flag kept in a
+    /// VGPR).
+    fn dead(&self, v: Value, seen: &mut Vec<Value>) -> bool {
+        if self.stale.contains(&v) {
+            return true;
+        }
+        let st = self.x.st;
+        if self.mask_data != MaskData::Console
+            && (st.masks.contains_key(&v) || st.highs.contains_key(&v))
+        {
+            return true;
+        }
+        let Some(&(b, i)) = self.phi_at.get(&v) else {
+            return false;
+        };
+        if seen.contains(&v) {
+            return true;
+        }
+        seen.push(v);
+        self.x.p.blocks[b].phis[i]
+            .args
+            .iter()
+            .all(|&a| self.dead(a, seen))
+    }
+
+    /// `s_bcnt1_i32_b*` of the lanes that differ from the first lane's value:
+    /// `v_readfirstlane_b32 s, v`, `v_cmp_eq_u32 m, s, v`, `s_xor_b* d, m, exec`. The
+    /// compiler tests a value for being the same in the whole wave this way, to take a
+    /// scalar path; both paths give each lane the same result, so the lanes of a host
+    /// wave may ask it of their own first lane, whatever the wave's size.
+    fn uniform_test(&self, inst: &Inst) -> bool {
+        let p = self.x.p;
+        let writer = |v: Value| -> Option<&'a Inst> {
+            let b = *self.def_block.get(&v)?;
+            p.blocks[b]
+                .insts
+                .iter()
+                .find(|i| i.writes.iter().any(|w| w.1 == v))
+        };
+        let scalar = |i: &Inst, op: &Operand| match *op {
+            Operand::Scalar { code, .. } if code != NULL && code != EXEC => i.read(Reg::S(code)),
+            _ => None,
+        };
+        if !inst.name().starts_with("s_bcnt1_i32_") {
+            return false;
+        }
+        let Fields::Sop { src, .. } = &inst.fields else {
+            return false;
+        };
+        let Some(xor) = src.first().and_then(|o| scalar(inst, o)).and_then(writer) else {
+            return false;
+        };
+        let Fields::Sop { src, .. } = &xor.fields else {
+            return false;
+        };
+        if !matches!(xor.name(), "s_xor_b64" | "s_xor_b32")
+            || !src
+                .iter()
+                .any(|o| matches!(o, Operand::Scalar { code: EXEC, .. }))
+        {
+            return false;
+        }
+        let Some(cmp) = src.iter().find_map(|o| scalar(xor, o)).and_then(writer) else {
+            return false;
+        };
+        let Fields::Valu(f) = &cmp.fields else {
+            return false;
+        };
+        if !matches!(cmp.name(), "v_cmp_eq_u32" | "v_cmp_eq_i32") || f.sdwa.is_some() || f.dpp.is_some() {
+            return false;
+        }
+        let lanes = f.src.iter().find_map(|o| match *o {
+            Operand::Vector { reg, .. } => cmp.read(Reg::V(reg)),
+            _ => None,
+        });
+        let first = f.src.iter().find_map(|o| scalar(cmp, o)).and_then(writer);
+        lanes.is_some()
+            && first.is_some_and(|fl| {
+                fl.name() == "v_readfirstlane_b32"
+                    && matches!(&fl.fields, Fields::Valu(g)
+                        if matches!(g.src.first(), Some(&Operand::Vector { reg, .. })
+                            if fl.read(Reg::V(reg)) == lanes))
+            })
+    }
+
+    fn is_mask(&self, v: Option<Value>) -> bool {
+        v.is_some_and(|v| self.x.st.masks.contains_key(&v))
+    }
+
+}
