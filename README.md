@@ -1,6 +1,6 @@
 # N_VICE
 
-Development preview 0.6.0-preview.33. Unofficial fork of JAXE. Licensed under GPL-3.0-or-later; see LICENSE, README.upstream.md and third-party notices. Use synthetic or authorized workloads. Historical development reports remain in prior source archives.
+Development preview 0.6.0-preview.34. Unofficial fork of JAXE. Licensed under GPL-3.0-or-later; see LICENSE, README.upstream.md and third-party notices. Use synthetic or authorized workloads. Historical development reports remain in prior source archives.
 
 ## Build (Windows x64 / MSVC)
 
@@ -11,7 +11,7 @@ powershell -ExecutionPolicy Bypass -File .\release\Build-N_VICE.ps1
 .\release\bin\N_VICE.exe opt-version
 ```
 
-Expected identity: `JAXE_OPT_VERSION=0.6.0-preview.33`. Launch `release/N_VICE Launcher.cmd`. The bundled runtime DLLs and shader snapshots originate from the user-supplied binary JAXE v2026.12.06.13 archive. The executable is built locally; the build helper copies newly built replacement shaders. Original artwork is retained in assets/TG.webp and release/N_VICE.ico. Third-party licenses apply; verify redistribution rights before publishing. No original executable, saves or optional mod menu are bundled.
+Expected identity: `JAXE_OPT_VERSION=0.6.0-preview.34`. Launch `release/N_VICE Launcher.cmd`. The bundled runtime DLLs and shader snapshots originate from the user-supplied binary JAXE v2026.12.06.13 archive. The executable is built locally; the build helper copies newly built replacement shaders. Original artwork is retained in assets/TG.webp and release/N_VICE.ico. Third-party licenses apply; verify redistribution rights before publishing. No original executable, saves or optional mod menu are bundled.
 
 ## Preview 15 — consolidated launcher and memory policy
 

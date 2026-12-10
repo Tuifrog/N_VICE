@@ -2,7 +2,7 @@
 //! handles all hit tests, resizing, native caption buttons and system commands.
 //! No child window, client-area change, timer or GPU draw is introduced.
 
-use std::{cell::Cell, ffi::c_void, ptr, sync::OnceLock};
+use std::{cell::Cell, ffi::c_void, ptr};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMNCRP_USEWINDOWSTYLE,
@@ -102,8 +102,9 @@ unsafe extern "system" {
 }
 
 pub(super) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("N_VICE_CUSTOM_CAPTION").as_deref() != Ok("0"))
+    // Preview 33 disabled DWM non-client rendering and left a broken frame.
+    // Retire this path even for direct launches with stale environment settings.
+    false
 }
 
 fn scaled(n: i32, dpi: u32) -> i32 {
