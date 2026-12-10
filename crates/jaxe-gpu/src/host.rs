@@ -131,16 +131,13 @@ unsafe impl Sync for Host {}
 /// releases reach the host at once, from its own threads, while the host
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
-static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
-/// Submissions started and finished (waited for).
-static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TIMELINE: crate::opt_submission_sync::Timeline<Retired> = crate::opt_submission_sync::Timeline::new();
 
 /// Host submissions started so far, and the number up to which they have
 /// finished: what is noted at the first is read by no list the card may
 /// still run once the second has reached it.
 pub(crate) fn submissions() -> (u64, u64) {
-    (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
+    TIMELINE.snapshot()
 }
 
 /// A list of ours sent ahead of a submission, open, and the lease of the
@@ -152,7 +149,7 @@ type Small = (crate::allocators::Lease, ID3D12GraphicsCommandList);
 /// texture events' uploads; title lists' waits
 /// recorded anew), each with the submission it went in, the lease of the
 /// allocator it was recorded from and the copies it names, held until that
-/// submission has finished ([`FINISHED`]); then the lease goes back and the
+/// submission has finished ([`finished`]); then the lease goes back and the
 /// list is used again.
 type SmallList = (
     u64,
@@ -165,7 +162,7 @@ static SMALL_LISTS: Mutex<Vec<SmallList>> = Mutex::new(Vec::new());
 /// The copy queue's lists ([`Host::copy_send`]), each with the submission
 /// it went ahead of and the lease of the allocator it was recorded from:
 /// given back, and the list used again, once that submission has finished
-/// ([`FINISHED`]), which its queue ran behind the list's copies.
+/// ([`finished`]), which its queue ran behind the list's copies.
 type CopyList = (u64, Option<crate::allocators::Lease>, ID3D12GraphicsCommandList);
 static COPY_LISTS: Mutex<Vec<CopyList>> = Mutex::new(Vec::new());
 
@@ -623,12 +620,12 @@ fn sweep() {
 
 /// The number of the last submission finished (waited for, or landed).
 pub(crate) fn finished() -> u64 {
-    FINISHED.load(Ordering::Acquire)
+    TIMELINE.finished()
 }
 
 /// The number of the last submission started.
 pub(crate) fn started() -> u64 {
-    STARTED.load(Ordering::Acquire)
+    TIMELINE.started()
 }
 
 /// `JAXE_NOTE_BUFFERS=1`: whether host objects of 1 MiB or more are
@@ -899,48 +896,26 @@ pub(crate) fn shown_after_let_go(texture: &ID3D12Resource, slot: u32, by: &str) 
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
-    let started = STARTED.load(Ordering::Acquire);
-    if started <= FINISHED.load(Ordering::Acquire) {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
-        return;
-    }
-    // A landing may have completed and drained RETIRED between the first
-    // FINISHED read and acquisition of the lock. Recheck while serialized
-    // with bury; otherwise an already-completed item can miss its drain.
-    let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-    if started <= FINISHED.load(Ordering::Acquire) {
-        drop(retired);
+    if let Some(object) = TIMELINE.retire(object, |object| Retired(Box::new(object))) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
     } else {
         RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-        retired.push((started, Retired(Box::new(object))));
     }
 }
 
-/// Number of outstanding retirement entries and entries already eligible
-/// for a drain. Counts objects, not bytes; one object can hold many resources.
+/// Outstanding retirements; eligible entries are removed atomically at completion.
 pub(crate) fn opt_retire_stats() -> [u64; 2] {
-    let retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-    let done = FINISHED.load(Ordering::Acquire);
-    [retired.len() as u64, retired.iter().filter(|(at, _)| *at <= done).count() as u64]
+    TIMELINE.stats()
 }
 
-/// Drops what waited for submissions up to `finished`.
-fn bury(finished: u64) {
-    let done: Vec<(u64, Retired)> = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        if retired.is_empty() {
-            return;
-        }
-        let (done, keep) = std::mem::take(&mut *retired)
-            .into_iter()
-            .partition(|(at, _)| *at <= finished);
-        *retired = keep;
-        done
-    };
-    drop(done);
+/// The caller has verified GPU completion and finished CPU copy-back.
+/// Keep the returned objects alive until the caller releases its other locks.
+fn complete_submission(first: u64, last: u64) -> Vec<Retired> {
+    match TIMELINE.complete(first, last) {
+        Ok(ready) => ready,
+        Err(reason) => fail(format_args!("submission lifetime protocol: {reason}; range {first}..={last}")),
+    }
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -1018,7 +993,7 @@ pub(crate) fn removal_context() -> String {
     let phase = SUBMITTING[0].load(Ordering::Relaxed);
     // Submissions sent ahead ([`late`]) run on the card whatever the
     // submitting thread is doing.
-    let open = STARTED.load(Ordering::Relaxed).saturating_sub(FINISHED.load(Ordering::Relaxed));
+    let open = TIMELINE.started().saturating_sub(TIMELINE.finished());
     let card = match (phase, open) {
         (2, _) => String::new(),
         (_, 0) => " (nothing of ours was running on the card)".to_owned(),
@@ -1037,8 +1012,8 @@ pub(crate) fn removal_context() -> String {
         crate::pipeline::removal_note(),
         RETIREMENTS[0].load(Ordering::Relaxed),
         RETIREMENTS[1].load(Ordering::Relaxed),
-        STARTED.load(Ordering::Relaxed),
-        FINISHED.load(Ordering::Relaxed),
+        TIMELINE.started(),
+        TIMELINE.finished(),
     );
     let trail = match TRAIL.try_lock() {
         Ok(trail) => trail,
@@ -6228,7 +6203,7 @@ impl Host {
     /// submission has finished, or a new one. [`keep_small`] keeps it once
     /// it is closed and sent.
     fn small_list(&self) -> Option<Small> {
-        let finished = FINISHED.load(Ordering::Acquire);
+        let finished = TIMELINE.finished();
         let kept = {
             let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
             // Those whose submission has finished give their allocators back.
@@ -6377,7 +6352,7 @@ impl Host {
     /// this thread's copy allocators: one whose submission has finished, or
     /// a new one. [`keep_copy`] keeps it once it is closed and sent.
     fn copy_list(&self) -> Option<Small> {
-        let finished = FINISHED.load(Ordering::Acquire);
+        let finished = TIMELINE.finished();
         let kept = {
             let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
             // Those whose submission has finished give their allocators back.
@@ -8096,11 +8071,16 @@ impl Host {
             }
         }
         // In the order given: what tells the title the card is done.
+        let mut first = 0;
         let mut last = 0;
         let mut landed = Vec::new();
         for item in items {
             match item {
                 Late::Run(mut flight) => {
+                    if first == 0 { first = flight.number; }
+                    if last != 0 && last + 1 != flight.number {
+                        fail(format_args!("submission lifetime protocol: non-contiguous relay flight {} after {last}", flight.number));
+                    }
                     last = flight.number;
                     for (run, &i) in flight.order.iter().enumerate() {
                         crate::cardzones::layers_landed(&mut flight.layers, run, flight.sent_at);
@@ -8117,10 +8097,14 @@ impl Host {
                 Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
             }
         }
-        if last > 0 {
-            FINISHED.store(last, Ordering::Release);
+        // Copy-back, flight releases and title notifications are complete.
+        // Validate a live device before publishing the retirement frontier.
+        let retired = if last > 0 {
+            check_device_after_wait("relay completion publication");
+            let ready = complete_submission(first, last);
             presents_landed(last);
-        }
+            ready
+        } else { Vec::new() };
         self.log_messages();
         {
             let mut line = line();
@@ -8181,9 +8165,7 @@ impl Host {
         // counts on these objects being gone when it wakes (a settle is for
         // title memory, a fence, a value or the count of lists in the air,
         // all set above; the card's budget figures are read, not waited on).
-        if last > 0 {
-            bury(last);
-        }
+        drop(retired);
         RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
@@ -8777,7 +8759,7 @@ impl Host {
     /// Sends `list`, a closed list of ours (the present's copy), as a
     /// flight ([`late`]): not waited for, settled with the
     /// others. The caller keeps the list and does not reset it before the
-    /// submission whose number comes back has finished ([`FINISHED`]); 0 if
+    /// submission whose number comes back has finished ([`finished`]); 0 if
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
         late_threads();
@@ -8938,7 +8920,7 @@ impl Host {
         crate::descriptor::make_waiting();
         // The title's freed view slots whose lists have finished go back to its pool.
         crate::slotfree::send();
-        let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        let this_submission = TIMELINE.begin();
         // The graphics queue's work of this submission (its sends, and its
         // lists if they run there) goes behind a compute flight the title's
         // value waits before it wait for. Otherwise it waits for compute
@@ -9442,7 +9424,7 @@ impl Host {
         }
         let _ = &firsts;
         crate::cardzones::layers_unread();
-        FINISHED.store(this_submission, Ordering::Release);
+        // The GPU draw fence is not the CPU lifetime frontier: copy-back remains.
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
@@ -9531,8 +9513,10 @@ impl Host {
         // let go (the drops need no lock of ours, and no other submission
         // need wait for them), and still before the caller hears that the
         // submission is done.
+        check_device_after_wait("synchronous completion publication");
+        let retired = complete_submission(this_submission, this_submission);
         drop(submitted);
-        bury(this_submission);
+        drop(retired);
         working(was_working);
         None
     }
@@ -9557,8 +9541,8 @@ impl Host {
             tracing::error!(queue = name, submitted, completed,
                 removed_sentinel = completed == u64::MAX, "N_VICE_GPU_FAULT_QUEUE");
         }
-        tracing::error!(started = STARTED.load(Ordering::Acquire),
-            finished = FINISHED.load(Ordering::Acquire),
+        tracing::error!(started = TIMELINE.started(),
+            finished = TIMELINE.finished(),
             dred_requested = dred_on(), "N_VICE_GPU_FAULT_SNAPSHOT");
         if !dred_on() {
             return;
@@ -12434,7 +12418,7 @@ impl Plots {
         v[0] = crate::draw::drawn();
         v[1] = crate::draw::dispatched();
         v[2] = crate::draw::dropped_now();
-        v[3] = STARTED.load(Ordering::Relaxed);
+        v[3] = TIMELINE.started();
         v[4] = SUBMISSION_US[0].load(Ordering::Relaxed);
         v[5] = SUBMISSION_US[1].load(Ordering::Relaxed);
         for i in 0..2 {
@@ -13078,7 +13062,7 @@ impl Host {
             // its own, one whose last flight has finished or a new one.
             let mut air = 0;
             let slot = if late() && !read_now {
-                let finished = FINISHED.load(Ordering::Acquire);
+                let finished = TIMELINE.finished();
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;

@@ -1,6 +1,6 @@
 # N_VICE
 
-Development preview 0.6.0-preview.35. Unofficial fork of JAXE. Licensed under GPL-3.0-or-later; see LICENSE, README.upstream.md and third-party notices. Use synthetic or authorized workloads. Historical development reports remain in prior source archives.
+Development preview 0.6.0-preview.36. Unofficial fork of JAXE. Licensed under GPL-3.0-or-later; see LICENSE, README.upstream.md and third-party notices. Use synthetic or authorized workloads. Historical development reports remain in prior source archives.
 
 ## Build (Windows x64 / MSVC)
 
@@ -11,7 +11,7 @@ powershell -ExecutionPolicy Bypass -File .\release\Build-N_VICE.ps1
 .\release\bin\N_VICE.exe opt-version
 ```
 
-Expected identity: `JAXE_OPT_VERSION=0.6.0-preview.35`. Launch `release/N_VICE Launcher.cmd`. The bundled runtime DLLs and shader snapshots originate from the user-supplied binary JAXE v2026.12.06.13 archive. The executable is built locally; the build helper copies newly built replacement shaders. Original artwork is retained in assets/TG.webp and release/N_VICE.ico. Third-party licenses apply; verify redistribution rights before publishing. No original executable, saves or optional mod menu are bundled.
+Expected identity: `JAXE_OPT_VERSION=0.6.0-preview.36`. Launch `release/N_VICE Launcher.cmd`. The bundled runtime DLLs and shader snapshots originate from the user-supplied binary JAXE v2026.12.06.13 archive. The executable is built locally; the build helper copies newly built replacement shaders. Original artwork is retained in assets/TG.webp and release/N_VICE.ico. Third-party licenses apply; verify redistribution rights before publishing. No original executable, saves or optional mod menu are bundled.
 
 ## Preview 15 — consolidated launcher and memory policy
 
@@ -130,3 +130,10 @@ For fault reproduction: enable Crash data, keep GPU timings off and the same gra
 The isolated NTE2 example now compiles dependency-closed scalar SSA into a deterministic slot program and emits standalone LLVM IR functions for selected SSA values. The backend executes original and optimized graphs on identical synthetic inputs, comparing all original executable definitions. Unknown, opaque, phi, cyclic and non-scalar dependencies are excluded; SCC and masked shifts are explicit. Tests cover 20,480 randomized reference cases, plus 20,480 original/optimized input sets, unsupported dependencies and input checks. This is not a DXIL container, driver validation, full CFG lowering or production shader replacement. Production translation sources/cache inputs are unchanged. LocalTrace is not included. No GPU performance gain or Windows build/test result is claimed.
 
 Run `cargo test --locked --release --target x86_64-pc-windows-msvc -p jaxe-shader --example nte2-audit`. To inspect an authorized raw GFX10 program use the existing example command; append an SSA value ID to print its standalone LLVM function. The regular launcher and runtime identity are synchronized to Preview 35.
+
+
+## Preview 36 — submission lifetime synchronization
+
+A single timeline gate linearizes submission begin, CPU/GPU completion publication and resource retirement. The relay completes only a contiguous prefix; synchronous submissions publish completion after copy-back and title writes, not merely after draw fences. Device removal is checked before publication. Deferred objects are destroyed outside timeline/submission locks and after relay notifications. Descriptor reclamation retains the existing three-frame grace and requires a completed epoch even under pressure; the former early-return fallback is removed. Frame and callback publication use acquire/release ordering. No new GPU-wide wait, shader rewrite, cache fingerprint change or launcher setting. The existing guest frame-grace assumption, descriptor content updates and complete cross-queue ownership remain separate audit areas. High descriptor pressure may retain more resources or expose pool exhaustion rather than return unsafe slots. LocalTrace is not included. Windows validation and GPU stability/performance remain pending.
+
+Run `cargo test --locked --release --target x86_64-pc-windows-msvc -p jaxe-gpu --lib opt_submission_sync::tests`, `cargo test --locked --release --target x86_64-pc-windows-msvc -p jaxe-gpu --lib opt_slot_sync_tests` and the existing `opt_gpu_stability_tests` before building.

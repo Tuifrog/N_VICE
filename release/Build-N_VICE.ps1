@@ -21,7 +21,7 @@ try {
     } finally {
         $env:PATH = $oldPath
     }
-    if ($probeExit -ne 0 -or $probe -notcontains 'JAXE_OPT_VERSION=0.6.0-preview.35') {
+    if ($probeExit -ne 0 -or $probe -notcontains 'JAXE_OPT_VERSION=0.6.0-preview.36') {
         throw "Unexpected build identity: $probe"
     }
     # Prefer shader outputs compiled from this source tree over the bundled snapshot.

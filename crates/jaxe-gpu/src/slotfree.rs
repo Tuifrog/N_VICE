@@ -47,8 +47,8 @@
 //!
 //! The pool has no count of its own and `desc_view_pool_alloc` returns 0
 //! from an empty list, untested by its callers. More than [`LIMIT`] slots
-//! waiting is taken as a fault of this module's: the oldest are pushed
-//! early, their holds ended first all the same, counted and said once.
+//! waiting is treated as pressure, not proof that GPU use has ended.
+//! Slots are never pushed early to satisfy the soft limit.
 //!
 //! What the push calls is the title's function as it was, which is a
 //! compare-and-exchange loop on the pool's globals and may run on any
@@ -62,7 +62,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 /// is taken (module comment).
 const FRAMES: u64 = 3;
 
-/// Slots waiting at most. The pool holds 327,680; a driven run frees up to
+/// Soft pressure threshold, not a release permission. The pool holds 327,680; a driven run frees up to
 /// some 2,800 a frame.
 const LIMIT: usize = 65_536;
 
@@ -83,7 +83,8 @@ static PUSH: AtomicUsize = AtomicUsize::new(0);
 
 const DEFERRED: usize = 0;
 const PUSHED: usize = 1;
-const EARLY: usize = 2;
+#[cfg(feature = "diagnostics")]
+const EARLY: usize = 2; // Retained metric: always zero under the strict policy.
 const WAITED_FRAMES: usize = 3;
 /// Host slots made null while their slot waits here: of texture and other
 /// views (must be 0: `crate::texevents::freed_held` keeps a registry
@@ -94,7 +95,7 @@ const NULLED_WAITING: usize = 4;
 const COUNTS: usize = 6;
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static MOST: AtomicU64 = AtomicU64::new(0);
-static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
+static PRESSURE_SAID: AtomicU64 = AtomicU64::new(0);
 /// Diagnostics: the slots in [`QUEUE`], by their record's address, for
 /// [`nulled`].
 #[cfg(feature = "diagnostics")]
@@ -109,7 +110,7 @@ pub(crate) fn waits(slot: u64) -> bool {
 
 /// The detour is placed: `push` is `desc_view_pool_free` as it was.
 pub fn placed(push: usize) {
-    PUSH.store(push, Relaxed);
+    PUSH.store(push, std::sync::atomic::Ordering::Release);
 }
 
 /// The title freed the view slot at `slot` (its record's address), and the
@@ -129,9 +130,9 @@ pub fn defer(slot: u64) {
     FRAME[DEFERRED].fetch_add(1, Relaxed);
     #[cfg(feature = "diagnostics")]
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
-    let frame = crate::frame::current();
     {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let frame = crate::frame::current();
         q.push_back(Waiting { slot, frame, stamp: 0 });
         MOST.fetch_max(q.len() as u64, Relaxed);
     }
@@ -143,48 +144,23 @@ pub fn defer(slot: u64) {
 /// submission (`Host::submit`). The holds are ended outside the queue's
 /// lock: ending one takes the registry's lock and makes the host slot.
 pub(crate) fn send() {
-    let push = PUSH.load(Relaxed);
+    let push = PUSH.load(std::sync::atomic::Ordering::Acquire);
     if push == 0 {
         return;
     }
-    let frame = crate::frame::current();
-    let (started, finished) = (crate::host::started(), crate::host::finished());
-    let mut ready = Vec::new();
-    let mut early = 0u64;
-    {
+    let (ready, pressure) = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        if q.is_empty() {
-            return;
-        }
-        // Oldest first, so the frames and the stamps rise along the queue.
-        for w in q.iter_mut() {
-            if w.stamp != 0 {
-                continue;
-            }
-            if frame < w.frame + FRAMES {
-                break;
-            }
-            w.stamp = started.max(1);
-        }
-        while let Some(w) = q.front() {
-            let over = q.len() > LIMIT;
-            if !over && (w.stamp == 0 || finished < w.stamp) {
-                break;
-            }
-            early += u64::from(over && (w.stamp == 0 || finished < w.stamp));
-            FRAME[WAITED_FRAMES].fetch_add(frame.saturating_sub(w.frame), Relaxed);
-            ready.push(w.slot);
-            q.pop_front();
-        }
-    }
-    if early > 0 {
-        FRAME[EARLY].fetch_add(early, Relaxed);
-        if EARLY_SAID.swap(1, Relaxed) == 0 {
-            tracing::warn!(
-                "freed view slots: more than {LIMIT} wait to go back to the title's pool; the oldest go back before \
-                 their lists have finished (said once; counted in the periodic line)"
-            );
-        }
+        if q.is_empty() { return; }
+        // Capture after acquiring the queue lock: do not stamp entries
+        // appended after a stale snapshot taken by another caller.
+        let frame = crate::frame::current();
+        let (started, finished) = crate::host::submissions();
+        let ready = collect_ready(&mut q, frame, started, finished);
+        (ready, q.len())
+    };
+    if pressure > LIMIT && PRESSURE_SAID.swap(1, Relaxed) == 0 {
+        tracing::warn!(waiting = pressure, soft_limit = LIMIT,
+            "descriptor retirement pressure: preserving GPU lifetime, no early reuse");
     }
     if ready.is_empty() {
         return;
@@ -207,6 +183,50 @@ pub(crate) fn send() {
     }
 }
 
+// Frame grace remains necessary for recorded but not yet submitted
+// guest lists. A matured slot additionally requires its real CPU/GPU epoch.
+fn collect_ready(q: &mut VecDeque<Waiting>, frame: u64, started: u64, finished: u64) -> Vec<u64> {
+    for w in q.iter_mut() {
+        if w.stamp != 0 { continue; }
+        if frame.saturating_sub(w.frame) < FRAMES { break; }
+        w.stamp = started.max(1);
+    }
+    let mut ready = Vec::new();
+    while let Some(w) = q.front() {
+        if w.stamp == 0 || finished < w.stamp { break; }
+        FRAME[WAITED_FRAMES].fetch_add(frame.saturating_sub(w.frame), Relaxed);
+        ready.push(w.slot);
+        q.pop_front();
+    }
+    ready
+}
+
+#[cfg(test)]
+mod opt_slot_sync_tests {
+    use super::*;
+    #[test]
+    fn pressure_cannot_override_frame_or_fence() {
+        let mut q: VecDeque<_> = (0..=LIMIT as u64)
+            .map(|slot| Waiting { slot, frame: 10, stamp: 0 }).collect();
+        assert!(collect_ready(&mut q,12,9,9).is_empty());
+        assert_eq!(q.len(), LIMIT+1);
+        assert!(collect_ready(&mut q,13,10,9).is_empty());
+        assert!(q.iter().all(|w| w.stamp == 10));
+        assert_eq!(collect_ready(&mut q,14,11,10).len(),LIMIT+1);
+        assert!(q.is_empty());
+    }
+    #[test]
+    fn new_entries_need_a_new_stamp() {
+        let mut q = VecDeque::from([Waiting {slot: 1,frame: 5,stamp: 0}]);
+        assert!(collect_ready(&mut q,8,20,19).is_empty());
+        q.push_back(Waiting {slot: 2,frame: 8,stamp: 0});
+        assert_eq!(collect_ready(&mut q,11,24,20),vec![1]);
+        assert_eq!(q.front().unwrap().stamp,24);
+        assert!(collect_ready(&mut q,12,25,23).is_empty());
+        assert_eq!(collect_ready(&mut q,12,25,24),vec![2]);
+    }
+}
+
 /// Diagnostics: the host slot of the title slot at `handle` was made null;
 /// `buffer`: it held a buffer view. Counted if the slot waits here; of
 /// texture and other views, counted by `what` it showed (the texture's
@@ -216,7 +236,7 @@ pub(crate) fn send() {
 #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
 pub(crate) fn nulled(handle: u64, buffer: bool, what: impl FnOnce() -> String, how: impl FnOnce() -> String) -> Option<String> {
     #[cfg(feature = "diagnostics")]
-    if PUSH.load(Relaxed) != 0
+    if PUSH.load(std::sync::atomic::Ordering::Acquire) != 0
         && WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&handle))
     {
         FRAME[NULLED_WAITING + usize::from(buffer)].fetch_add(1, Relaxed);

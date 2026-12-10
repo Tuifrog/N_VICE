@@ -31,6 +31,7 @@ mod sparse;
 pub mod cardmem;
 mod hostmem;
 mod opt_ownership;
+mod opt_submission_sync;
 mod opt_native_memory;
 mod poolheap;
 pub mod heapfeed;
