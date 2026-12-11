@@ -1753,7 +1753,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     };
     let range = range(&view);
     let placed = matches!(view, View::Placed(..));
-    let buffer = range.is_some() && !matches!(&view, View::Placed(false, resource, _) if resource[0] != BUFFER);
+    let buffer = range.is_some() && !matches!(&view, View::Placed(_, resource, _) if resource[0] != BUFFER);
     if null {
         count(N::Nulls);
     } else {
@@ -2090,7 +2090,7 @@ fn refused_kind(view: &View) -> usize {
 /// of a texture.
 fn range(view: &View) -> Option<(u64, u64)> {
     match view {
-        View::Placed(false, resource, desc) if resource[0] != BUFFER => {
+        View::Placed(_, resource, desc) if resource[0] != BUFFER => {
             let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
             Some((address, address.saturating_add(1)))
         }

@@ -4032,7 +4032,22 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
-        if !self.bind(list, p, true) {
+        let wind=p.stages.iter().any(|s|s.shader.hash.eq_ignore_ascii_case("5bb23d336331db1d"));
+        let bound=self.bind(list,p,true);
+        if wind {
+            static SEEN:AtomicU64=AtomicU64::new(0);
+            let count=SEEN.fetch_add(1,Ordering::Relaxed)+1;
+            if count<=4 || count.is_power_of_two() {
+                tracing::info!(count,frame=crate::frame::current(),bound,x,y,z,threads,
+                    "N_VICE_WIND_DISPATCH");
+                #[cfg(feature="diagnostics")]
+                for n in self.record_views(p,true) {
+                    tracing::info!(count,slot=n.slot,entry=n.entry,view=?n.view,
+                        "N_VICE_WIND_BINDING");
+                }
+            }
+        }
+        if !bound {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }

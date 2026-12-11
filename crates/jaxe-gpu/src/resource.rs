@@ -1404,6 +1404,62 @@ fn same_shape(written: &ResourceDesc, read: &ResourceDesc) -> bool {
         && element(written.format).is_some_and(|e| e.1 == 1 && Some(e) == element(read.format))
 }
 
+// A placed view of an existing GPU-written texture must resolve to that
+// object, not a second texture initialized from the guest's stale CPU
+// memory. Require identical physical shape and format; format casts
+// continue through the existing cast_at path for SRVs.
+fn placed_target_compatible(w:&ResourceDesc,r:&ResourceDesc,unordered:bool)->bool {
+    same_shape(w,r) && w.format==r.format
+        && w.sample_count==r.sample_count
+        && w.sample_quality==r.sample_quality
+        && w.layout==r.layout
+        && (!unordered || w.flags & 4 != 0)
+        && (unordered || w.flags & 8 == 0)
+}
+
+pub(crate) fn placed_target_at(address:u64,desc:&[u32;14],unordered:bool)->Option<This> {
+    if address==0 {return None;}
+    // SAFETY: the placed descriptor has the ResourceDesc layout.
+    let read=unsafe{desc.as_ptr().cast::<ResourceDesc>().read_unaligned()};
+    let targets=TARGETS_AT.lock().unwrap_or_else(|e|e.into_inner());
+    let this=*targets.get(&address)? as This;
+    // As with cast_at/alias_of, the title keeps its resource objects live
+    // until work that names them completes. Host lists and staged views
+    // keep the resolved host copy through their existing lifetime machinery.
+    placed_target_compatible(&resource(this).desc,&read,unordered).then_some(this)
+}
+
+#[cfg(test)]
+mod nte2_wind_target_tests {
+    use super::*;
+    fn volume()->ResourceDesc {
+        ResourceDesc {dimension:4,alignment:0,width:64,height:32,
+            depth_or_array_size:16,mip_levels:1,format:10,
+            sample_count:1,sample_quality:0,layout:0,flags:4}
+    }
+    #[test]
+    fn placed_views_require_matching_gpu_resource() {
+        let w=volume();
+        let mut r=w;
+        r.flags=0;
+        assert!(placed_target_compatible(&w,&r,false));
+        assert!(placed_target_compatible(&w,&r,true));
+        let mut no_uav=w;
+        no_uav.flags=1;
+        assert!(!placed_target_compatible(&no_uav,&r,true));
+        for changed in [
+            ResourceDesc{depth_or_array_size:8,..r},
+            ResourceDesc{dimension:3,..r},
+            ResourceDesc{format:11,..r},
+            ResourceDesc{sample_count:2,..r},
+            ResourceDesc{layout:1,..r},
+            ResourceDesc{width:32,..r},
+        ] {
+            assert!(!placed_target_compatible(&w,&changed,true));
+        }
+    }
+}
+
 /// Why a shader view placed in the memory of a texture the host writes, in
 /// a format the pair table casts that texture's format to
 /// (`crate::formatviews`), is left to the copy ([`cast_at`]).

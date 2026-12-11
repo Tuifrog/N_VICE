@@ -1860,6 +1860,9 @@ impl HostHeap {
             };
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.cpu(index));
+                if matches!(&view,View::Placed(true,r,_) if r[0]!=1) {
+                    made[index as usize]=0;
+                }
             }
             // A shader view the title placed at an object's memory, made
             // at its write.
@@ -2874,7 +2877,12 @@ pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize,
     let depth = u32::from(d.DepthOrArraySize).max(1);
     let within = |first: u32, count: u32, of: u32| first < of && (count == u32::MAX || (count > 0 && count <= of - first));
     let dimension = words[1];
-    let ok = if unordered {
+    // A 3D view is never interchangeable with a 2D/array view.
+    // Validate both directions before interpreting mip and slice words.
+    let volume = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let ok = if !volume_view_compatible(volume,dimension) {
+        false
+    } else if unordered {
         let mip = words[at];
         match dimension {
             // Texture1D, Texture2D.
@@ -2910,6 +2918,23 @@ pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize,
         }
     }
     ok
+}
+
+fn volume_view_compatible(volume:bool,view_dimension:u32)->bool {
+    volume == (view_dimension==8)
+}
+
+#[cfg(test)]
+mod nte2_wind_view_tests {
+    use super::*;
+    #[test]
+    fn volume_view_kind_is_not_a_2d_array() {
+        assert!(volume_view_compatible(true,8));
+        assert!(!volume_view_compatible(true,4));
+        assert!(!volume_view_compatible(true,5));
+        assert!(!volume_view_compatible(false,8));
+        assert!(volume_view_compatible(false,4));
+    }
 }
 
 /// A view's description as dwords.
@@ -3321,10 +3346,17 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                 crate::nullviews::made(crate::nullviews::OLD_NO_RESOURCE);
             }
             if resource[0] != BUFFER {
-                // shortcut: unordered access to a texture the title placed
-                // itself is not mirrored; give it a resource as shader
-                // views of such textures get when a dispatch writes one.
-                once!(dimension = resource[0], "unordered texture view: of a texture the title placed, not mirrored, not made");
+                // Only an existing, compatible GPU target is accepted.
+                // A missing owner is not a license to invent a new copy.
+                if *unordered {
+                    static SAID: std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+                    let n=SAID.fetch_add(1,std::sync::atomic::Ordering::Relaxed)+1;
+                    if n<=8 || n.is_power_of_two() {
+                        let address=u64::from(desc[10]) | u64::from(desc[11])<<32;
+                        tracing::warn!(address=format_args!("{address:#x}"),dimension=resource[0],
+                            view_dimension=desc[1],format=desc[0],count=n,"N_VICE_PLACED_UAV_UNRESOLVED");
+                    }
+                }
                 return None;
             }
             // The resource description's width, after the alignment, cut
@@ -3405,7 +3437,7 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
 fn placed_texture_with(view: &View, making: bool) -> Option<View> {
     const BUFFER: u32 = 1;
     use crate::formatviews::{N, add};
-    let View::Placed(false, resource, desc) = view else {
+    let View::Placed(unordered, resource, desc) = view else {
         return None;
     };
     // The registry's views lie where no texture the host writes does
@@ -3415,6 +3447,26 @@ fn placed_texture_with(view: &View, making: bool) -> Option<View> {
     }
     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
     let words: Option<[u32; 10]> = desc[..10].try_into().ok();
+    // Both placed UAVs and same-format placed SRVs of GPU-written memory
+    // use the very same existing resource. Never create a private mirror
+    // for a write; that would disconnect the next frame's readers.
+    if let Some(texture)=crate::resource::placed_target_at(address,resource,*unordered) {
+        if making && resource[0]==4 {
+            static SAID: std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+            let n=SAID.fetch_add(1,std::sync::atomic::Ordering::Relaxed)+1;
+            if n<=8 || n.is_power_of_two() {
+                tracing::info!(address=format_args!("{address:#x}"),unordered=*unordered,
+                    view_dimension=desc[1],format=desc[0],count=n,"N_VICE_VOLUME_TARGET_RESOLVED");
+            }
+        }
+        return Some(if *unordered { View::Unordered(texture as usize,0,words) }
+                    else { View::Shader(texture as usize,words) });
+    }
+    if *unordered {
+        // No title resource with a proven compatible layout. Do not
+        // fabricate an independent UAV or assume its resource state.
+        return None;
+    }
     // The view's format, or the description's if it names none.
     let format = if desc[0] != 0 { desc[0] } else { resource[8] };
     match crate::resource::cast_at(address, resource, format) {
@@ -3529,7 +3581,7 @@ pub(crate) fn texture_use(view: &View) -> Option<TextureUse> {
         View::Shader(r, _) | View::Unordered(r, ..) => {
             *r != 0 && crate::resource::buffer_bytes(*r as crate::object::This).is_none()
         }
-        View::Placed(false, resource, _) => resource[0] != BUFFER,
+        View::Placed(_, resource, _) => resource[0] != BUFFER,
         _ => false,
     };
     if !texture {
