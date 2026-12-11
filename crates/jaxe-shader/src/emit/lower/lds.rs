@@ -145,8 +145,8 @@ impl<'a> Lower<'a> {
         let a=self.vgprs(inst,addr.as_ref().ok_or("an LDS address")?,1)?[0];
         // Use only guest LDS words, never the translator's exchange/counter
         // scratch. A wrapped or out-of-range byte address cannot reach a
-        // host pointer outside the group allocation. Reads use a safe
-        // index and select zero; stores/atomics execute only in bounds.
+        // host pointer outside the group allocation. All memory operations
+        // run only in bounds, and skipped reads return zero.
         let dword=|l:&mut Self,bytes:u32,access_bytes:u32|->(V,V) {
             let c=l.cur;
             let off=l.s.m.i32(bytes);
@@ -207,9 +207,8 @@ impl<'a> Lower<'a> {
             let mask = self.s.m.i32((1u32 << bits) - 1);
             if name.starts_with("ds_read") {
                 let reg = dst_reg.ok_or("an LDS read result")?;
-                let w=self.s.m.load(c,p);
-                let zero=self.s.m.i32(0);
-                let w=self.s.m.select(c,valid,w,zero);
+                let w=self.lds_checked_load(p,valid);
+                let c=self.cur;
                 let x = self.s.m.bin(c, Bin::LShr, w, sh);
                 let x = if base.contains("_i") {
                     let k = self.s.m.i32(32 - bits);
@@ -272,9 +271,7 @@ impl<'a> Lower<'a> {
             for (off, w) in elements {
                 for k in 0..w {
                     let (p,valid)=dword(self,off+4*k,4);
-                    let x=self.s.m.load(self.cur,p);
-                    let zero=self.s.m.i32(0);
-                    let x=self.s.m.select(self.cur,valid,x,zero);
+                    let x=self.lds_checked_load(p,valid);
                     self.write(inst, Reg::V(reg + n), x, guard);
                     n += 1;
                 }
@@ -382,6 +379,15 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg), r, None);
         }
         Ok(())
+    }
+
+    // Do not issue even a dummy LDS load on an inactive/OOB lane: dword
+    // zero might be written concurrently by a legitimate active lane.
+    fn lds_checked_load(&mut self,p:V,valid:V)->V {
+        let zero=self.s.m.i32(0);
+        let at=self.begin_guarded(Some(valid));
+        let value=self.s.m.load(self.cur,p);
+        self.end_guarded(at,&[(value,zero)])[0]
     }
 
     /// `ds_add_u32` on the LDS dword at `p` with `data`, as a compare-exchange
