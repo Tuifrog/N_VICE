@@ -152,6 +152,14 @@ enum Owner {
 /// ([`reserved`]). Taken buffers come and
 /// go with the title's creation and release ([`take`], [`untake`]).
 static OWNED: RwLock<BTreeMap<usize, (usize, Owner)>> = RwLock::new(BTreeMap::new());
+
+// Serialize ownership transitions and loose-window publication. Never
+// hold this gate during D3D allocation or retirement. Release OWNED
+// before taking LOOSE; the gate excludes other ownership changes.
+static WINDOW_TRANSITION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) fn window_transaction() -> std::sync::MutexGuard<'static, ()> {
+    WINDOW_TRANSITION.lock().unwrap_or_else(|e| e.into_inner())
+}
 /// Whether [`OWNED`] holds any range (asked first by [`owned`] and
 /// [`touches_owned`], which draws and copies call).
 static ANY_OWNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -369,7 +377,7 @@ fn committed_heap(base: usize, len: usize, kind: u32, flags: u64, protect: u32) 
 /// Whether all of `[at, at + len)` is memory the GPU owns;
 /// a `len` of 0 asks about the byte at `at`.
 pub(crate) fn owned(at: usize, len: usize) -> bool {
-    if !ANY_OWNED.load(Relaxed) {
+    if !ANY_OWNED.load(std::sync::atomic::Ordering::Acquire) {
         return false;
     }
     let end = at.saturating_add(len.max(1));
@@ -378,7 +386,7 @@ pub(crate) fn owned(at: usize, len: usize) -> bool {
 
 /// Whether any of `[at, at + len)` is memory the GPU owns.
 pub(crate) fn touches_owned(at: usize, len: usize) -> bool {
-    if !ANY_OWNED.load(Relaxed) {
+    if !ANY_OWNED.load(std::sync::atomic::Ordering::Acquire) {
         return false;
     }
     let end = at.saturating_add(len.max(1));
@@ -390,7 +398,7 @@ pub(crate) fn touches_owned(at: usize, len: usize) -> bool {
 /// longer keeps in it. One relaxed load while no buffer is taken.
 #[inline]
 pub(crate) fn touches_taken(at: usize, len: usize) -> bool {
-    if !ANY_TAKEN.load(Relaxed) {
+    if !ANY_TAKEN.load(std::sync::atomic::Ordering::Acquire) {
         return false;
     }
     let end = at.saturating_add(len.max(1));
@@ -399,7 +407,7 @@ pub(crate) fn touches_taken(at: usize, len: usize) -> bool {
 
 /// Whether all of `[at, at + len)` lies in one taken buffer.
 pub(crate) fn in_taken(at: usize, len: usize) -> bool {
-    if !ANY_TAKEN.load(Relaxed) {
+    if !ANY_TAKEN.load(std::sync::atomic::Ordering::Acquire) {
         return false;
     }
     let end = at.saturating_add(len.max(1));
@@ -435,7 +443,7 @@ pub(crate) fn clear_of_taken(lo: usize, hi: usize, at: usize, end: usize) -> Opt
 // Unsized root/page asks keep their original page alignment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LoosePlan { Mirrored(usize,usize), Owned, Conflict }
-fn loose_plan(map:&BTreeMap<usize,(usize,Owner)>,lo:usize,hi:usize,at:usize,end:usize,unsized:bool)->LoosePlan {
+fn loose_plan(map:&BTreeMap<usize,(usize,Owner)>,lo:usize,hi:usize,at:usize,end:usize,unsized_ask:bool)->LoosePlan {
     if lo>at || at>=end || end>hi { return LoosePlan::Conflict; }
     if map.range(..=lo).next_back().is_some_and(|(_,v)|v.0>=hi) {
         return LoosePlan::Owned;
@@ -448,15 +456,15 @@ fn loose_plan(map:&BTreeMap<usize,(usize,Owner)>,lo:usize,hi:usize,at:usize,end:
     }
     let aligned=|n:usize,k:usize|n.checked_add(k-1).map(|v|v&!(k-1));
     let from=aligned(from,0x10000).filter(|&v|v<=at)
-        .or_else(|| (!unsized).then(||aligned(from,256)).flatten().filter(|&v|v<=at))
-        .or_else(|| (!unsized).then(||aligned(from,16)).flatten().filter(|&v|v<=at));
+        .or_else(|| (!unsized_ask).then(||aligned(from,256)).flatten().filter(|&v|v<=at))
+        .or_else(|| (!unsized_ask).then(||aligned(from,16)).flatten().filter(|&v|v<=at));
     match from {
         Some(from) if from<=at && to>=end => LoosePlan::Mirrored(from,to),
         _=>LoosePlan::Conflict,
     }
 }
-pub(crate) fn plan_loose_window(lo:usize,hi:usize,at:usize,end:usize,unsized:bool)->LoosePlan {
-    loose_plan(&owned_map(),lo,hi,at,end,unsized)
+pub(crate) fn plan_loose_window(lo:usize,hi:usize,at:usize,end:usize,unsized_ask:bool)->LoosePlan {
+    loose_plan(&owned_map(),lo,hi,at,end,unsized_ask)
 }
 
 #[cfg(test)]
@@ -481,7 +489,7 @@ mod nte2_loose_window_tests {
 
 /// The starts of the taken buffers sharing a byte with `[at, at + len)`.
 pub(crate) fn taken_meeting(at: usize, len: usize) -> Vec<usize> {
-    if !ANY_TAKEN.load(Relaxed) {
+    if !ANY_TAKEN.load(std::sync::atomic::Ordering::Acquire) {
         return Vec::new();
     }
     let end = at.saturating_add(len.max(1));
@@ -493,29 +501,39 @@ pub(crate) fn taken_meeting(at: usize, len: usize) -> Vec<usize> {
 /// of it is the GPU's already.
 pub(crate) fn take(start: usize, len: usize) -> bool {
     let Some(end) = start.checked_add(len).filter(|_| len > 0) else { return false };
+    let transition = window_transaction();
     let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
     if meeting(&owned, start, end).next().is_some() {
         return false;
     }
     owned.insert(start, (end, Owner::Taken));
     TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).insert(start, crate::frame::current());
-    ANY_OWNED.store(true, Relaxed);
-    ANY_TAKEN.store(true, Relaxed);
+    ANY_OWNED.store(true, std::sync::atomic::Ordering::Release);
+    ANY_TAKEN.store(true, std::sync::atomic::Ordering::Release);
     TAKEN_NOW[0].fetch_add(1, Relaxed);
     TAKEN_NOW[1].fetch_add(len as u64, Relaxed);
+    drop(owned);
+    let invalidated = crate::shadow::invalidate_loose(start as u64,end as u64);
+    drop(transition);
+    for copy in invalidated { crate::host::retire(copy); }
     true
 }
 
 /// The taken buffer at `start` is no longer the GPU's (its release, or a
 /// creation that failed). False if none was taken there.
 pub(crate) fn untake(start: usize) -> bool {
+    let transition = window_transaction();
     let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
     let Some(&(end, Owner::Taken)) = owned.get(&start) else { return false };
     owned.remove(&start);
     TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).remove(&start);
     TAKEN_NOW[0].fetch_sub(1, Relaxed);
     TAKEN_NOW[1].fetch_sub((end - start) as u64, Relaxed);
-    ANY_OWNED.store(!owned.is_empty(), Relaxed);
+    ANY_OWNED.store(!owned.is_empty(), std::sync::atomic::Ordering::Release);
+    drop(owned);
+    let invalidated = crate::shadow::invalidate_loose(start as u64,end as u64);
+    drop(transition);
+    for copy in invalidated { crate::host::retire(copy); }
     true
 }
 
@@ -769,8 +787,10 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
     if title_placed && (kind, flags, protect) != POOL {
         return;
     }
+    let Some(end) = base.checked_add(len) else { return };
+    let transition = window_transaction();
     let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
-    let end = base + len;
+    let mut affected = Vec::new();
     if (kind, flags, protect) == POOL {
         POOL_PLACEMENTS.fetch_add(1, Relaxed);
         let held = owned.range(..=base).next_back().is_some_and(|(_, v)| end <= v.0);
@@ -782,6 +802,7 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
                 owned.iter().filter(|(_, v)| v.1 == Owner::Pool).map(|(&b, v)| (b, v.0)).collect();
             for (b, e) in gone {
                 owned.remove(&b);
+                affected.push((b,e));
                 tracing::debug!(
                     base = format_args!("{b:#x}"),
                     len = format_args!("{:#x}", e - b),
@@ -789,6 +810,7 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
                 );
             }
             owned.insert(base, (end, Owner::Pool));
+            affected.push((base,end));
             tracing::debug!(
                 base = format_args!("{base:#x}"),
                 len = format_args!("{len:#x}"),
@@ -806,6 +828,7 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
                 "alias pool: a reservation of it was given back: another reservation lies over it"
             );
             owned.remove(&b);
+            affected.push((b.max(base),e.min(end)));
             if b < base {
                 owned.insert(b, (base, Owner::Pool));
             }
@@ -814,7 +837,14 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
             }
         }
     }
-    ANY_OWNED.store(!owned.is_empty(), Relaxed);
+    ANY_OWNED.store(!owned.is_empty(), std::sync::atomic::Ordering::Release);
+    drop(owned);
+    let mut invalidated = Vec::new();
+    for (start,end) in affected {
+        invalidated.extend(crate::shadow::invalidate_loose(start as u64,end as u64));
+    }
+    drop(transition);
+    for copy in invalidated { crate::host::retire(copy); }
 }
 
 /// The title reserved `[base, base + len)` with these arguments of
@@ -1161,8 +1191,7 @@ pub(crate) fn window_over_taken(at: usize, len: usize, start: usize, bytes: usiz
             frame = crate::frame::current(),
             buffers = %taken_met(start, bytes),
             requested_overlap_bytes = overlap,
-            "memory the GPU owns: a window of title memory outside buffers is made partly over a buffer the \
-             GPU owns: it shows title memory's bytes there, not what the GPU holds (the first 16 said, then \
+            "memory the GPU owns: overlapping loose window request rejected (the first 16 said, then \
              each that doubles the count)"
         );
     }
@@ -1377,7 +1406,7 @@ pub(crate) fn log(frames: f64) {
             bytes as f64 / 1e6,
             if refused.is_empty() { "nothing went through title memory".to_owned() } else { refused.join("; ") },
         );
-        if ANY_TAKEN.load(Relaxed) || STALE[0].load(Relaxed) > 0 {
+        if ANY_TAKEN.load(std::sync::atomic::Ordering::Acquire) || STALE[0].load(Relaxed) > 0 {
             let frame = [STALE[2].swap(0, Relaxed), STALE[3].swap(0, Relaxed)];
             let readers = stale_readers();
             tracing::debug!(

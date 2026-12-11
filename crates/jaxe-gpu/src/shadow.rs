@@ -4576,107 +4576,130 @@ fn cover(windows: impl Iterator<Item = (u64, u64)>) -> u64 {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::new());
 
+// Called under regions::window_transaction after the ownership map
+// changed. Withdraw every intersecting window, not just the part that
+// changed. In-flight references remain alive through host retirement.
+pub(crate) fn invalidate_loose(start:u64,end:u64)->Vec<Arc<Shadow>> {
+    if end<=start { return Vec::new(); }
+    let mut map=LOOSE.lock().unwrap_or_else(|e|e.into_inner());
+    let keys:Vec<_>=map.range(..(end,0))
+        .filter(|(key,_)|window_intersects(**key,start,end))
+        .map(|(key,_)|*key).collect();
+    let mut old=Vec::with_capacity(keys.len());
+    for key in keys {
+        if let Some(shadow)=map.remove(&key) {
+            crate::descriptor::stage::changed(key.0,key.0.saturating_add(key.1));
+            old.push(shadow);
+        }
+    }
+    crate::descriptor::stage::changed(start,end);
+    old
+}
+fn window_intersects((base,len):(u64,u64),start:u64,end:u64)->bool {
+    len>0 && start<end && base<end && start<base.saturating_add(len)
+}
+
 #[track_caller]
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
-    let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-    let (mut start, mut len) = window_of(address, end, WINDOW);
     use crate::regions::LoosePlan;
-    let plan=crate::regions::plan_loose_window(start as usize,(start+len) as usize,address as usize,end as usize,unsized_ask);
-    let owned=match plan {
-        LoosePlan::Mirrored(s,e)=> {start=s as u64;len=(e-s) as u64;false},
-        LoosePlan::Owned=>true,
-        LoosePlan::Conflict=>{
-            crate::regions::window_over_taken(address as usize,(end-address) as usize,start as usize,len as usize,std::panic::Location::caller());
-            return None;
-        }
-    };
-    // A window that would begin in the first 64 KiB, for an ask above it
-    // ([`NULL_PAGE`]): none either. One run refused every ask below
-    // 0x10000 and still had the window at 0 (1.3 refreshes a frame, 5.6 MB,
-    // 4.6 ms): an ask at 0x10000 or a little above, outside every buffer,
-    // makes the 4 MiB window from 0 all the same. Such asks come from the
-    // directory of title memory by address (`crate::memory`), which makes
-    // a copy for a 64 KiB page a shader reached by a raw address (the
-    // structure builder's stages reached page 0x10000) and asks for the page's start
-    // without a length; on Wine 0x10000 holds a thread's stack ("a copy of
-    // title memory spans a guard page ... copy=0x0+0x400000 region=0x11000").
-    if start < NULL_PAGE {
-        drop(map);
-        #[cfg(feature = "diagnostics")]
-        say_null_ask(address, end - address, std::panic::Location::caller());
-        NULL_ASKS.fetch_add(1, Ordering::Relaxed);
-        return None;
-    }
-    // Under the lock, with the handing out: see `let_go_idle`.
-    let note = |shadow: &Shadow| {
+    let base=address & !(WINDOW-1);
+    let limit=end.checked_add(WINDOW-1)? & !(WINDOW-1);
+    let plan=||crate::regions::plan_loose_window(
+        base as usize,limit as usize,address as usize,end as usize,unsized_ask);
+    let note=|shadow:&Shadow| {
         crate::host::note_used(&shadow.used);
-        shadow.asked[0].fetch_min(address, Ordering::Relaxed);
-        shadow.asked[1].fetch_max(end, Ordering::Relaxed);
-        if unsized_ask {
-            shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
-        }
+        shadow.asked[0].fetch_min(address,Ordering::Relaxed);
+        shadow.asked[1].fetch_max(end,Ordering::Relaxed);
+        if unsized_ask { shadow.unsized_asks.fetch_add(1,Ordering::Relaxed); }
     };
-    if let Some(shadow) = map.get(&(start, len)) {
-        if shadow.owned == owned {
-            let still_valid=if owned {crate::regions::owned(start as usize,len as usize)}
-                else {!crate::regions::touches_owned(start as usize,len as usize)};
-            if still_valid {
+    for _ in 0..3 {
+        let (start,len,owned,initial)={
+            let transition=crate::regions::window_transaction();
+            let initial=plan();
+            let (start,len,owned)=match initial {
+                LoosePlan::Mirrored(s,e)=>(s as u64,(e-s) as u64,false),
+                LoosePlan::Owned=>(base,limit-base,true),
+                LoosePlan::Conflict=>{
+                    drop(transition);
+                    crate::regions::window_over_taken(address as usize,(end-address) as usize,base as usize,(limit-base) as usize,std::panic::Location::caller());
+                    return None;
+                }
+            };
+            if start<NULL_PAGE {
+                drop(transition);
+                #[cfg(feature="diagnostics")]
+                say_null_ask(address,end-address,std::panic::Location::caller());
+                NULL_ASKS.fetch_add(1,Ordering::Relaxed);
+                return None;
+            }
+            let map=LOOSE.lock().unwrap_or_else(|e|e.into_inner());
+            if let Some(shadow)=map.get(&(start,len)).filter(|s|s.owned==owned) {
                 note(shadow);
                 return Some(shadow.clone());
             }
-            return None;
+            (start,len,owned,initial)
+        };
+        // No table or ownership lock during D3D12 resource allocation.
+        let candidate=if owned {
+            Arc::new(Shadow::owned_copy(start,len,true)?)
+        } else {
+            let mapped=window_mapped_for(len);
+            let is_mapped=mapped.is_some();
+            let (buffer,data)=match mapped {
+                Some(made)=>made,
+                None=>host()?.shared_buffer(crate::hostmem::Pool::Copies,len)?,
+            };
+            crate::host::name(&buffer,||format!("title memory {start:#x}+{len:#x}"));
+            // SAFETY: the newly created buffer is live.
+            let gpu=unsafe{buffer.GetGPUVirtualAddress()};
+            let mut shadow=Shadow::new(buffer,data,gpu,start,len);
+            shadow.window=true;
+            shadow.mapped=is_mapped;
+            Arc::new(shadow)
+        };
+        let (answer,old,published)={
+            let transition=crate::regions::window_transaction();
+            if plan()!=initial {
+                drop(transition);
+                drop(candidate);
+                continue;
+            }
+            let mut map=LOOSE.lock().unwrap_or_else(|e|e.into_inner());
+            if let Some(shadow)=map.get(&(start,len)).filter(|s|s.owned==owned) {
+                note(shadow);
+                (shadow.clone(),None,false)
+            } else {
+                note(&candidate);
+                let old=map.insert((start,len),candidate.clone());
+                crate::descriptor::stage::changed(start,start+len);
+                (candidate.clone(),old,true)
+            }
+        };
+        if let Some(old)=old { crate::host::retire(old); }
+        if published {
+            if owned {
+                crate::regions::refused(crate::regions::Refused::Window,address as usize,(end-address) as usize);
+            } else {
+                #[cfg(feature="diagnostics")]
+                if crate::bufobj::counts_miss(address as usize) { padded::window_made(); }
+            }
         }
-        // Do not return a cached copy from the opposite ownership class.
-        // Existing GPU users keep their references through retirement.
-        let stale=map.remove(&(start,len)).expect("window exists");
-        crate::descriptor::stage::changed(start,start+len);
-        crate::host::retire(stale);
+        return Some(answer);
     }
-    // Memory the GPU owns: a window of its own in the card's memory, kept
-    // for the run. Outside buffers there it shows bytes no buffer's copy
-    // shares (said once: no such ask is expected, the title's pool holds
-    // buffer and texture objects only).
-    if owned {
-        crate::regions::refused(crate::regions::Refused::Window, address as usize, (end - address) as usize);
-        let shadow = Arc::new(Shadow::owned_copy(start, len, true)?);
-        if !crate::regions::owned(start as usize,len as usize) { return None; }
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
-        crate::descriptor::stage::changed(start, start + len);
-        return Some(shadow);
+    None
+}
+
+#[cfg(test)]
+mod nte2_window_lifecycle_tests {
+    use super::window_intersects;
+    #[test]
+    fn intersection_is_half_open_and_includes_large_windows() {
+        assert!(window_intersects((0x10000,0x1000000),0x900000,0x900100));
+        assert!(window_intersects((10,20),29,31));
+        assert!(!window_intersects((10,20),30,40));
+        assert!(!window_intersects((10,20),0,10));
+        assert!(!window_intersects((10,20),15,15));
     }
-    // Recheck before allocation: a newly taken range is not a valid mirror.
-    if crate::regions::touches_owned(start as usize,len as usize) {
-        return None;
-    }
-    // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
-    let mapped = window_mapped_for(len);
-    let is_mapped = mapped.is_some();
-    let (buffer, data) = match mapped {
-        Some(made) => made,
-        None => host()?.shared_buffer(crate::hostmem::Pool::Copies, len)?,
-    };
-    crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
-    // SAFETY: a live buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    tracing::trace!(
-        start = format_args!("{start:#x}"),
-        len,
-        "host copy: of loose memory, made"
-    );
-    #[cfg(feature = "diagnostics")]
-    if crate::bufobj::counts_miss(address as usize) {
-        padded::window_made();
-    }
-    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
-    shadow.window = true;
-    shadow.mapped = is_mapped;
-    let shadow = Arc::new(shadow);
-    if crate::regions::touches_owned(start as usize,len as usize) { return None; }
-    note(&shadow);
-    map.insert((start, len), shadow.clone());
-    crate::descriptor::stage::changed(start, start + len);
-    Some(shadow)
 }
 
 /// For device-removed reports: the copy of title memory whose host range
