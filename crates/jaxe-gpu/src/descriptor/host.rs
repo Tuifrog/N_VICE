@@ -3328,6 +3328,15 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             }
             if let Some(view) = placed_texture_with(view, true) {
                 let made = make(&view, at);
+                if resource[0]==4 {
+                    static SAID:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+                    let n=SAID.fetch_add(1,std::sync::atomic::Ordering::Relaxed)+1;
+                    if n<=8 || n.is_power_of_two() {
+                        let address=u64::from(desc[10]) | u64::from(desc[11])<<32;
+                        tracing::info!(address=format_args!("{address:#x}"),unordered=*unordered,
+                            view_dimension=desc[1],made=made.is_some(),count=n,"N_VICE_VOLUME_VIEW_RESULT");
+                    }
+                }
                 #[cfg(feature = "diagnostics")]
                 if made.is_none()
                     && let View::Shader(r, _) = view
@@ -3645,7 +3654,7 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let (buffer, dimension) = match view {
         View::Unordered(r, _, desc) => (
             is_buffer(r) || desc.is_some_and(|d| d[1] == 1),
-            desc.map(|d| d[1]),
+            desc.map(|d| d[1]).or_else(||crate::resource::is_volume(*r as crate::object::This).then_some(8)),
         ),
         View::Placed(true, resource, desc) => (resource[0] == 1, Some(desc[1])),
         // Shader views of buffers read nothing through a null buffer view:
@@ -3659,6 +3668,11 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         // Textures: a null view of the title's dimension (1D, arrays, 3D,
         // cubes), not always 2D.
         View::Shader(_, Some(desc)) => return null_like(desc, at),
+        View::Shader(r,None) if crate::resource::is_volume(*r as crate::object::This) => {
+            let mut words=[0u32;10];
+            words[1]=8;
+            return null_like(&words,at);
+        }
         View::Placed(false, _, desc) => {
             return null_like(desc[..10].try_into().unwrap_or(&[0; 10]), at);
         }
@@ -3722,7 +3736,7 @@ fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Some(D3D12_UAV_DIMENSION_TEXTURE3D) => {
             desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
             desc.Anonymous.Texture3D = D3D12_TEX3D_UAV {
-                WSize: u32::MAX,
+                WSize: 1,
                 ..Default::default()
             };
         }

@@ -2430,6 +2430,12 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
 }
 
 /// A buffer's host memory and size; `None` for textures.
+// Used when the title did not supply an explicit view description and
+// host descriptor creation failed. Do not substitute a 2D null for a volume.
+pub(crate) fn is_volume(this: This)->bool {
+    !this.is_null() && resource(this).desc.dimension==4
+}
+
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {
         return None;
