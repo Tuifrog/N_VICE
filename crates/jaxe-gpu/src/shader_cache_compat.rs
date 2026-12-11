@@ -29,7 +29,7 @@ fn pixel_identity()->Option<&'static [String;3]> {
     static OLD: OnceLock<Option<[String;3]>> = OnceLock::new();
     OLD.get_or_init(|| {
         let current=[PIXEL_HOST,PIXEL_SHADER,PIXEL_RULES];
-        let expected=[(20139, 0x56c8b389365d09aa),(52708, 0xa1656992c4ea350f),(25907, 0xd1ad751bf930e03f)];
+        let expected=[(20356, 0x9201d1d340108091),(52708, 0xa1656992c4ea350f),(25907, 0xd1ad751bf930e03f)];
         if !current.iter().zip(expected).all(|(s,e)|fingerprint(s)==e) {return None;}
         let host=PIXEL_HOST.split_once("\n// N_VICE targeted RDNA pixel heap policy, revision 1.\n")?.0.to_owned();
         let shader=PIXEL_SHADER.replacen("let index = if super::lower::heap_first_lane_here()\n            && self.pixel","let index = if super::lower::heap_first_lane()\n            && self.pixel",1);
@@ -191,7 +191,7 @@ mod tests {
         assert_eq!(fingerprint(&old[2]),(25732, 0x641f56b102d481d9));
         assert_eq!(shader_source(PIXEL_SHADER,false),old[1].as_str());
         assert_eq!(shader_source(PIXEL_RULES,false),old[2].as_str());
-        assert!(lower_identity().1.contains(&old[0]));
+        assert!(lower_identity().1.contains(old[0].as_str()));
         assert!(!lower_identity().1.contains("N_VICE targeted RDNA pixel heap policy, revision 1."));
     }
 

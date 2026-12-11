@@ -414,6 +414,9 @@ fn targeted_pixel_policy(hash:u64,amd_windows:bool,explicit_off:bool,global:bool
         && matches!(hash,0x35df_f737_5942_8365 | 0xd361_48c3_4da5_3e8c)
 }
 pub(super) fn targeted_pixel_heap(hash:u64)->bool {
+    // Almost every program is unaffected. Avoid extra environment lookups
+    // on the hot translation path for all other hashes.
+    if !matches!(hash,0x35df_f737_5942_8365 | 0xd361_48c3_4da5_3e8c) {return false;}
     let explicit_off=std::env::var("JAXE_HEAP_FIRST_LANE").ok().is_some_and(|v|v.trim()=="0");
     targeted_pixel_policy(hash,
         cfg!(windows) && HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed),
