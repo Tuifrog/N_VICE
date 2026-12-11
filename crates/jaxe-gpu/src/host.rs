@@ -6764,14 +6764,22 @@ impl Host {
             state: D3D12_RESOURCE_STATES,
         }
         // (A texture the host had no memory for has no copy and no state.)
-        fn find(seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
-            if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
+        fn find(seen: &mut Vec<Seen>, index: &mut std::collections::HashMap<usize,usize>,
+                hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
+            // Every indexed Arc is owned by seen until the end of this drain,
+            // so its identity cannot be recycled during the lookup's life.
+            let key = std::sync::Arc::as_ptr(hosted) as usize;
+            if let Some(&i) = index.get(&key) {
+                debug_assert!(std::sync::Arc::ptr_eq(&seen[i].hosted, hosted));
                 return Some(i);
             }
+            // Do not cache failed creation; preserve the original retry.
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
+            let i = seen.len();
             seen.push(Seen { hosted: hosted.clone(), texture, state });
-            Some(seen.len() - 1)
+            index.insert(key,i);
+            Some(i)
         }
         fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
             if seen[i].state != state {
@@ -6785,6 +6793,7 @@ impl Host {
         };
         crate::cardzones::layer(&list, true, "layer: mip handles' copies");
         let mut seen: Vec<Seen> = Vec::new();
+        let mut index = std::collections::HashMap::with_capacity(ops.len().min(256));
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
         // SAFETY: the list's last submission finished; live textures and
@@ -6797,7 +6806,7 @@ impl Host {
                     match op {
                         Op::Upload { into, buffer, copies } => {
                             buffers.push(buffer.clone());
-                            let Some(i) = find(&mut seen, into) else { continue };
+                            let Some(i) = find(&mut seen, &mut index, into) else { continue };
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
                                 list.ResourceBarrier(&std::mem::take(&mut barriers));
@@ -6817,7 +6826,7 @@ impl Host {
                             }
                         }
                         Op::Copy { from, into, subresources } => {
-                            let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
+                            let (Some(f), Some(i)) = (find(&mut seen, &mut index, from), find(&mut seen, &mut index, into)) else {
                                 continue;
                             };
                             move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
@@ -6840,7 +6849,7 @@ impl Host {
                             }
                         }
                         Op::Shows { handle, hosted } => {
-                            let _ = find(&mut seen, hosted);
+                            let _ = find(&mut seen, &mut index, hosted);
                             shows.push((*handle, hosted.clone()));
                         }
                     }

@@ -1607,6 +1607,10 @@ struct Store {
     opt_pressure: bool,
     opt_window_frame: u64,
     opt_window_rerequests: u64,
+    opt_window_bytes: u64,
+    opt_window_hits: u64,
+    opt_growth_windows: u64,
+    opt_contract_windows: u64,
     opt_thrash: bool,
     opt_soft_drops: u64,
     opt_soft_bytes: u64,
@@ -1760,14 +1764,29 @@ impl Store {
     /// below the real DXGI budget. Never relax the upstream pressure path
     /// near the real budget. Bound optional eviction work on the render path.
     fn trim_intelligent(&mut self, frame: u64, f: crate::cardmem::Figures) {
-        let cap = opt_cap_for_budget(None, f.budget);
-        self.opt_cap = cap;
-        if frame.saturating_sub(self.opt_window_frame) >= 60 {
-            self.opt_thrash = self.opt_reused.saturating_sub(self.opt_window_rerequests) >= 64;
+        let window = frame.saturating_sub(self.opt_window_frame) >= 60;
+        if window {
+            let misses = self.opt_reused.saturating_sub(self.opt_window_rerequests);
+            let bytes = self.opt_reused_bytes.saturating_sub(self.opt_window_bytes);
+            let hits = self.opt_kept_hits.saturating_sub(self.opt_window_hits);
+            // Both many small rerequests and fewer expensive rerequests matter.
+            // Require a meaningful miss fraction for the count-only trigger.
+            self.opt_thrash = misses >= 64 && misses.saturating_mul(20) >= hits
+                || bytes >= 8 << 20;
             self.opt_window_rerequests = self.opt_reused;
+            self.opt_window_bytes = self.opt_reused_bytes;
+            self.opt_window_hits = self.opt_kept_hits;
             self.opt_window_frame = frame;
         }
         let hard = real_pressure(f.system, f.used);
+        let previous = self.opt_cap;
+        let cap = intelligent_cap(f, self.kept_bytes, previous, window && self.opt_thrash, hard);
+        if previous != 0 && cap > previous {
+            self.opt_growth_windows = self.opt_growth_windows.saturating_add(1);
+        } else if previous != 0 && cap < previous {
+            self.opt_contract_windows = self.opt_contract_windows.saturating_add(1);
+        }
+        self.opt_cap = cap;
         if hard { self.opt_hard_frames = self.opt_hard_frames.saturating_add(1); }
         if self.opt_thrash { self.opt_thrash_frames = self.opt_thrash_frames.saturating_add(1); }
         self.opt_pressure = pressure_latched(f.used, f.target(), self.opt_pressure);
@@ -1775,8 +1794,8 @@ impl Store {
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         let mut dropped = 0u64;
         let mut count = 0usize;
-        let limit = if self.opt_thrash { 8 << 20 } else { 32 << 20 };
-        let floor = if self.opt_thrash { (128u64 << 20).min(cap) } else { 0 };
+        let limit = if self.opt_thrash && !self.opt_pressure { 8 << 20 } else { 32 << 20 };
+        let floor = if self.opt_thrash && !self.opt_pressure { (128u64 << 20).min(cap) } else { 0 };
         if hard || self.opt_pressure {
             if let Some([heaps, taken]) = crate::texheap::bytes() {
                 let mut free = heaps.saturating_sub(taken).saturating_add(going);
@@ -1898,7 +1917,7 @@ fn idle_policy() -> IdlePolicy {
             else if value.eq_ignore_ascii_case("intelligent") { IdlePolicy::Intelligent }
             else if let Ok(n) = value.parse::<u64>() { IdlePolicy::Fixed(n.min(8192) << 20) }
             else { IdlePolicy::Auto };
-        tracing::info!(?policy, "N_VICE_TEXTURE_RESIDENCY_POLICY");
+        tracing::info!(?policy, intelligent_revision = 2, "N_VICE_TEXTURE_RESIDENCY_POLICY");
         policy
     })
 }
@@ -1925,6 +1944,27 @@ fn adaptive_idle_cap(budget: u64, used: u64, target: u64, reserve: u64, kept: u6
     desired.min(previous.saturating_add(64 << 20))
 }
 
+// Intelligent V2: grow only on a completed churn window, near the current
+// cap, and with measured headroom. Usage already includes kept textures;
+// do not count pending frees or allocator holes as extra DXGI headroom.
+// Contract promptly when the budget shrinks; do not oscillate downward
+// merely because the current idle set temporarily becomes smaller.
+fn intelligent_cap(f: crate::cardmem::Figures, kept: u64, previous: u64, grow: bool, hard: bool) -> u64 {
+    let base = opt_cap_for_budget(None, f.budget);
+    let upper = (3u64 << 30).min(f.budget / 4).max(base);
+    let cap = if previous == 0 { base } else { previous.clamp(base, upper) };
+    if hard { return base; }
+    let safe = f.target().saturating_sub(f.reserve()).saturating_sub(256 << 20);
+    if f.used > safe {
+        return cap.min(kept.saturating_sub(f.used - safe).max(base));
+    }
+    if !grow || kept < opt_low_water(cap) { return cap; }
+    let room = safe - f.used;
+    if room < 64 << 20 { return cap; }
+    let candidate = cap.saturating_add(room.min(256 << 20)).min(kept.saturating_add(room)).min(upper);
+    cap.max(candidate)
+}
+
 fn reuse_score(hits: u8, last: u64, frame: u64) -> u8 {
     if frame.saturating_sub(last) > 600 { 0 } else { hits }
 }
@@ -1943,14 +1983,14 @@ fn opt_should_trim(bytes: u64, cap: u64, trimming: bool) -> bool {
 
 /// Snapshot of the indexed idle set and estimated pending releases. The
 /// latter is not an exact measure of freed or resident GPU memory.
-pub(crate) fn opt_texture_stats() -> [u64; 17] {
+pub(crate) fn opt_texture_stats() -> [u64; 19] {
     with_mips(|m| [m.store.kept_bytes, m.store.kept.len() as u64,
         m.store.by_name.len() as u64, m.store.going.iter().map(|g| g.2).sum(),
         OPT_IDLE_DROPS.load(Relaxed), OPT_IDLE_BYTES.load(Relaxed), m.store.opt_cap,
         m.store.opt_kept_hits, m.store.opt_reused, m.store.opt_reused_bytes,
         m.store.opt_soft_drops, m.store.opt_soft_bytes, m.store.opt_hard_frames,
         m.store.opt_thrash_frames, m.store.opt_protected, m.store.opt_pressure as u64,
-        m.store.opt_thrash as u64])
+        m.store.opt_thrash as u64, m.store.opt_growth_windows, m.store.opt_contract_windows])
 }
 
 #[cfg(test)]
@@ -1988,6 +2028,28 @@ mod opt_texture_tests {
         assert_eq!(adaptive_idle_cap(16*gib, 15*gib, 15*gib, gib, gib, 3*gib), gib);
         assert_eq!(adaptive_idle_cap(4*gib, gib, 3*gib, gib/4, gib, 3*gib), gib);
         assert_eq!(adaptive_idle_cap(0, u64::MAX, 0, 0, 0, 0), 0);
+    }
+    #[test]
+    fn intelligent_v2_grows_only_with_churn_and_headroom() {
+        let gib = 1u64 << 30;
+        let f = crate::cardmem::Figures { budget: 14*gib, system: 14*gib, used: 10*gib };
+        assert_eq!(intelligent_cap(f, gib, gib, false, false),gib);
+        assert_eq!(intelligent_cap(f, gib/2, gib, true, false),gib);
+        assert_eq!(intelligent_cap(f, gib, gib, true, false),gib+(256<<20));
+        assert_eq!(intelligent_cap(f, 3*gib, 3*gib, true, false),3*gib);
+        // An idle set temporarily below its cap does not force contraction.
+        assert_eq!(intelligent_cap(f, gib/2, 2*gib, false, false),2*gib);
+    }
+    #[test]
+    fn intelligent_v2_budget_contraction_and_small_card_bound() {
+        let gib = 1u64 << 30;
+        let f = crate::cardmem::Figures { budget: 14*gib, system: 14*gib, used: 13*gib };
+        assert_eq!(intelligent_cap(f, 2*gib, 3*gib, true, true),gib);
+        assert!(intelligent_cap(f, 2*gib, 3*gib, true, false)<2*gib);
+        let small = crate::cardmem::Figures { budget: 7*gib, system: 14*gib, used: 4*gib };
+        assert_eq!(intelligent_cap(small, 3*gib, 3*gib, true, false),7*gib/4);
+        let absent = crate::cardmem::Figures { budget: 0, system: 0, used: 0 };
+        assert_eq!(intelligent_cap(absent, 0, 0, true, true),0);
     }
     #[test]
     fn recent_eviction_matches_description_and_expires() {

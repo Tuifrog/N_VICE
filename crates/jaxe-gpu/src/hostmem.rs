@@ -484,6 +484,7 @@ fn opt_sample(groups: Option<[[u64; 4]; 2]>, sample_ms: u64) {
     tracing::info!(sample_ms, soft_evictions = tex[10], soft_eviction_bytes = tex[11],
         real_pressure_frames = tex[12], thrash_frames = tex[13], reuse_protected = tex[14],
         pressure_latched = tex[15] != 0, thrash_active = tex[16] != 0,
+        adaptive_growth_events = tex[17], adaptive_contraction_events = tex[18],
         "N_VICE_TEXTURE_PRESSURE");
     crate::opt_ownership::schedule(sample_ms);
     let [discarded, reset, refused, partial] = crate::mips::opt_cpu_page_stats();
