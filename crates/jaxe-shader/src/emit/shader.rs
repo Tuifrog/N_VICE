@@ -663,7 +663,7 @@ impl Shader {
         // hold different indices without the mark) have every non-constant index marked.
         let nonuniform = nonuniform
             || (!matches!(index, V::Const(_)) && super::lower::heap_nonuniform_here());
-        let index = if super::lower::heap_first_lane()
+        let index = if super::lower::heap_first_lane_here()
             && self.pixel
             && !nonuniform
             && !matches!(index, V::Const(_))

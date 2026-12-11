@@ -18,6 +18,28 @@ fn merge_equivalent() -> bool {
         same
     })
 }
+
+const PIXEL_HOST: &str = include_str!("../../jaxe-shader/src/emit/lower/host_policy.rs");
+const PIXEL_SHADER: &str = include_str!("../../jaxe-shader/src/emit/shader.rs");
+const PIXEL_RULES: &str = include_str!("../../jaxe-shader/src/emit/by_hash.rs");
+// Only these exact reviewed edits are exempted from the global hash. Tag
+// 8 of rules_for keys the altered shader containers separately. Any later
+// edit to one of the three files falls back to the real source fingerprint.
+fn pixel_identity()->Option<&'static [String;3]> {
+    static OLD: OnceLock<Option<[String;3]>> = OnceLock::new();
+    OLD.get_or_init(|| {
+        let current=[PIXEL_HOST,PIXEL_SHADER,PIXEL_RULES];
+        let expected=[(20139, 0x56c8b389365d09aa),(52708, 0xa1656992c4ea350f),(25907, 0xd1ad751bf930e03f)];
+        if !current.iter().zip(expected).all(|(s,e)|fingerprint(s)==e) {return None;}
+        let host=PIXEL_HOST.split_once("\n// N_VICE targeted RDNA pixel heap policy, revision 1.\n")?.0.to_owned();
+        let shader=PIXEL_SHADER.replacen("let index = if super::lower::heap_first_lane_here()\n            && self.pixel","let index = if super::lower::heap_first_lane()\n            && self.pixel",1);
+        let rules=PIXEL_RULES.replacen("    // Tag 8: targeted Windows AMD uniform-pixel scalarization v1.\n    if super::lower::targeted_pixel_heap(h) {\n        f.u64(8);\n        f.u64(1);\n        any = true;\n    }\n","",1);
+        let old=[host,shader,rules];
+        let expected=[(18591, 0x525fcdd90db63fdc),(52703, 0x21544a75784cc048),(25732, 0x641f56b102d481d9)];
+        if !old.iter().zip(expected).all(|(s,e)|fingerprint(s)==e) {return None;}
+        Some(old)
+    }).as_ref()
+}
 const EMIT: &str = include_str!("../../jaxe-shader/src/emit/mod.rs");
 const PREV_OPT: &str = include_str!("compat/preview22/optimizer.inc");
 const PREV_EMIT: &str = include_str!("compat/preview22/emit.inc");
@@ -47,6 +69,8 @@ pub(crate) fn enabled() -> bool {
 pub(crate) fn shader_source(source: &'static str, legacy: bool) -> &'static str {
     if legacy && source == OPT { OLD_OPT } else if legacy && source == EMIT { PREV_EMIT }
     else if source == OPT && merge_equivalent() { P40_OPT }
+    else if source == PIXEL_SHADER && pixel_identity().is_some() { pixel_identity().unwrap()[1].as_str() }
+    else if source == PIXEL_RULES && pixel_identity().is_some() { pixel_identity().unwrap()[2].as_str() }
     else { lower_source(source) }
 }
 pub(crate) fn previous_shader_source(source: &'static str) -> &'static str {
@@ -130,6 +154,9 @@ fn lower_identity() -> &'static (bool, String) {
         let mut changed = format!("N_VICE_NTE2_LOWER_CHANGED:{}:", LOWER.len());
         changed.push_str(LOWER);
         for &(name, _, source) in LOWER_PARTS {
+            let source=if name=="host_policy" && source==PIXEL_HOST {
+                pixel_identity().map_or(source,|old|old[0].as_str())
+            } else {source};
             changed.push_str(&format!("{}:{}:", name, source.len()));
             changed.push_str(source);
         }
@@ -156,6 +183,18 @@ const FINGERPRINTS: [(&str, (usize, u64)); 10] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn targeted_pixel_identity_preserves_only_reviewed_sources() {
+        let old=pixel_identity().expect("exact targeted pixel policy");
+        assert_eq!(fingerprint(&old[0]),(18591, 0x525fcdd90db63fdc));
+        assert_eq!(fingerprint(&old[1]),(52703, 0x21544a75784cc048));
+        assert_eq!(fingerprint(&old[2]),(25732, 0x641f56b102d481d9));
+        assert_eq!(shader_source(PIXEL_SHADER,false),old[1].as_str());
+        assert_eq!(shader_source(PIXEL_RULES,false),old[2].as_str());
+        assert!(lower_identity().1.contains(&old[0]));
+        assert!(!lower_identity().1.contains("N_VICE targeted RDNA pixel heap policy, revision 1."));
+    }
+
     #[test]
     fn nte2_production_lower_has_new_identity() {
         assert!(lower_manifest_matches());

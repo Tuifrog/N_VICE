@@ -404,3 +404,37 @@ pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
     })
 }
 
+
+// N_VICE targeted RDNA pixel heap policy, revision 1.
+// Two affected programs independently reported in larp #151/#906. Keep
+// the existing global policy and explicit overrides; only the per-program
+// rules digest changes when this targeted AMD workaround is applied.
+fn targeted_pixel_policy(hash:u64,amd_windows:bool,explicit_off:bool,global:bool)->bool {
+    amd_windows && !explicit_off && !global
+        && matches!(hash,0x35df_f737_5942_8365 | 0xd361_48c3_4da5_3e8c)
+}
+pub(super) fn targeted_pixel_heap(hash:u64)->bool {
+    let explicit_off=std::env::var("JAXE_HEAP_FIRST_LANE").ok().is_some_and(|v|v.trim()=="0");
+    targeted_pixel_policy(hash,
+        cfg!(windows) && HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed),
+        explicit_off,heap_first_lane())
+}
+pub(super) fn heap_first_lane_here()->bool {
+    heap_first_lane() || targeted_pixel_heap(super::by_hash::current_hash())
+}
+#[cfg(test)]
+mod nte2_targeted_pixel_policy_tests {
+    use super::*;
+    #[test]
+    fn only_known_amd_pixel_programs_get_new_rule() {
+        for h in [0x35df_f737_5942_8365,0xd361_48c3_4da5_3e8c] {
+            assert!(targeted_pixel_policy(h,true,false,false));
+            assert!(!targeted_pixel_policy(h,false,false,false));
+            assert!(!targeted_pixel_policy(h,true,true,false));
+            assert!(!targeted_pixel_policy(h,true,false,true));
+        }
+        for h in [0,0x4cc6_4e0e_379e_2541,0x06a8_af4c_9121_76a2,0x3b47_1c12_2be7_9b3e] {
+            assert!(!targeted_pixel_policy(h,true,false,false));
+        }
+    }
+}

@@ -523,6 +523,12 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     }
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
+    // Tag 8: targeted Windows AMD uniform-pixel scalarization v1.
+    if super::lower::targeted_pixel_heap(h) {
+        f.u64(8);
+        f.u64(1);
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
