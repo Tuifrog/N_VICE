@@ -271,11 +271,20 @@ impl<'a> Lower<'a> {
                 _ => Err(name),
             };
         }
-        let m = &mut self.s.m;
-        let _ = m;
+        if let Some(op) = Scalar32Op::decode(name) {
+            // All existing mask rejection and operand interpretation above
+            // still apply. Immediate values are sign-extended exactly once.
+            let a = if op == Scalar32Op::MoveImm { sext16(self) } else { src32(self,0)? };
+            let b = if op.unary() { None } else if op.uses_imm() { Some(sext16(self)) }
+                else { Some(src32(self,1)?) };
+            let (r, condition) = op.emit(&mut Scalar32Dxil { module: &mut self.s.m, block: c },a,b,scc.is_some());
+            self.set(lo,Val::I32(r));
+            if let (Some(scc),Some(condition)) = (scc,condition) {
+                self.vals.insert(scc,Val::Bit(condition));
+            }
+            return Ok(());
+        }
         let (r, carry): (V, Option<V>) = match name {
-            "s_mov_b32" => (src32(self, 0)?, None),
-            "s_movk_i32" => (sext16(self), None),
             "s_cselect_b32" => {
                 let cond = self.scc_in(inst)?;
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
@@ -293,46 +302,11 @@ impl<'a> Lower<'a> {
                     .op(c, "unary.i32", Attr::ReadNone, self.s.t.i32, 30, &[a]);
                 (r, None)
             }
-            "s_not_b32" => {
-                let a = src32(self, 0)?;
-                let ones = self.s.m.i32(u32::MAX);
-                (self.s.m.bin(c, Bin::Xor, a, ones), None)
-            }
-            "s_add_u32" | "s_add_i32" | "s_addk_i32" => {
-                let a = src32(self, 0)?;
-                let b = if name == "s_addk_i32" {
-                    sext16(self)
-                } else {
-                    src32(self, 1)?
-                };
-                let r = self.s.m.bin(c, Bin::Add, a, b);
-                let carry = if name == "s_add_u32" {
-                    Some(self.s.m.cmp(c, pred::IULT, r, a))
-                } else {
-                    None
-                };
-                (r, carry)
-            }
-            "s_sub_u32" | "s_sub_i32" => {
-                let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let r = self.s.m.bin(c, Bin::Sub, a, b);
-                let carry = (name == "s_sub_u32").then(|| self.s.m.cmp(c, pred::IULT, a, b));
-                (r, carry)
-            }
             "s_addc_u32" | "s_subb_u32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
                 let cin = self.scc_in(inst)?;
                 let (r, carry) = self.add_sub_carry(c, name == "s_addc_u32", a, b, Some(cin));
                 (r, Some(carry))
-            }
-            "s_mul_i32" | "s_mulk_i32" => {
-                let a = src32(self, 0)?;
-                let b = if name == "s_mulk_i32" {
-                    sext16(self)
-                } else {
-                    src32(self, 1)?
-                };
-                (self.s.m.bin(c, Bin::Mul, a, b), None)
             }
             "s_mul_hi_u32" | "s_mul_hi_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
@@ -373,35 +347,6 @@ impl<'a> Lower<'a> {
                 let w = self.s.m.bin(c, Bin::And, w, k127);
                 (self.bfe(a, b, w, name == "s_bfe_i32"), None)
             }
-            "s_and_b32" | "s_or_b32" | "s_xor_b32" | "s_andn2_b32" | "s_orn2_b32"
-            | "s_nand_b32" | "s_nor_b32" | "s_xnor_b32" => {
-                let (a, mut b) = (src32(self, 0)?, src32(self, 1)?);
-                let ones = self.s.m.i32(u32::MAX);
-                if name.contains("n2") {
-                    b = self.s.m.bin(c, Bin::Xor, b, ones);
-                }
-                let op = match &name[2..5] {
-                    "and" | "nan" => Bin::And,
-                    "or_" | "orn" | "nor" => Bin::Or,
-                    _ => Bin::Xor,
-                };
-                let mut r = self.s.m.bin(c, op, a, b);
-                if matches!(name, "s_nand_b32" | "s_nor_b32" | "s_xnor_b32") {
-                    r = self.s.m.bin(c, Bin::Xor, r, ones);
-                }
-                (r, None)
-            }
-            "s_lshl_b32" | "s_lshr_b32" | "s_ashr_i32" => {
-                let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let k31 = self.s.m.i32(31);
-                let b = self.s.m.bin(c, Bin::And, b, k31);
-                let op = match name {
-                    "s_lshl_b32" => Bin::Shl,
-                    "s_lshr_b32" => Bin::LShr,
-                    _ => Bin::AShr,
-                };
-                (self.s.m.bin(c, op, a, b), None)
-            }
             "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
                 let shift = u32::from(name.as_bytes()[6] - b'0');
@@ -417,18 +362,6 @@ impl<'a> Lower<'a> {
                 let add_ov = self.s.m.cmp(c, pred::IULT, r, t);
                 let carry = self.s.m.bin(c, Bin::Or, shift_ov, add_ov);
                 (r, Some(carry))
-            }
-            "s_min_u32" | "s_max_u32" | "s_min_i32" | "s_max_i32" => {
-                let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let p = match name {
-                    "s_min_u32" => pred::IULT,
-                    "s_max_u32" => pred::IUGT,
-                    "s_min_i32" => pred::SLT,
-                    _ => pred::SGT,
-                };
-                let t = self.s.m.cmp(c, p, a, b);
-                // SCC is 1 iff src0 won the comparison (`src0 < src1` or `src0 > src1`).
-                (self.s.m.select(c, t, a, b), Some(t))
             }
             "s_abs_i32" => {
                 let a = src32(self, 0)?;
@@ -526,4 +459,201 @@ impl<'a> Lower<'a> {
         }
     }
 
+}
+
+// NTE2 production scalar ALU: typed opcode selection and a single lowering
+// recipe shared by the DXIL emitter and CPU semantic tests. The legacy
+// operand/mask/control-flow paths remain authoritative for unsupported ops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scalar32Op {
+    Move, MoveImm, Not, Logic(Bin, bool, bool), Shift(Bin),
+    Add(bool), AddImm, Sub(bool), Mul, MulImm, MinMax(u8),
+}
+
+impl Scalar32Op {
+    fn decode(name: &str) -> Option<Self> {
+        use Scalar32Op::*;
+        Some(match name {
+            "s_mov_b32" => Move, "s_movk_i32" => MoveImm, "s_not_b32" => Not,
+            "s_and_b32" => Logic(Bin::And,false,false),
+            "s_or_b32" => Logic(Bin::Or,false,false),
+            "s_xor_b32" => Logic(Bin::Xor,false,false),
+            "s_andn2_b32" => Logic(Bin::And,true,false),
+            "s_orn2_b32" => Logic(Bin::Or,true,false),
+            "s_nand_b32" => Logic(Bin::And,false,true),
+            "s_nor_b32" => Logic(Bin::Or,false,true),
+            "s_xnor_b32" => Logic(Bin::Xor,false,true),
+            "s_lshl_b32" => Shift(Bin::Shl), "s_lshr_b32" => Shift(Bin::LShr),
+            "s_ashr_i32" => Shift(Bin::AShr),
+            "s_add_u32" => Add(false), "s_add_i32" => Add(true),
+            "s_addk_i32" => AddImm,
+            "s_sub_u32" => Sub(false), "s_sub_i32" => Sub(true),
+            "s_mul_i32" => Mul, "s_mulk_i32" => MulImm,
+            "s_min_u32" => MinMax(pred::IULT), "s_max_u32" => MinMax(pred::IUGT),
+            "s_min_i32" => MinMax(pred::SLT), "s_max_i32" => MinMax(pred::SGT),
+            _ => return None,
+        })
+    }
+
+    fn uses_imm(self) -> bool { matches!(self, Self::MoveImm | Self::AddImm | Self::MulImm) }
+    fn unary(self) -> bool { matches!(self, Self::Move | Self::MoveImm | Self::Not) }
+
+    fn emit<E: Scalar32Emitter>(self, e: &mut E, a: E::Word, b: Option<E::Word>, need_scc: bool)
+        -> (E::Word, Option<E::Condition>)
+    {
+        use Scalar32Op::*;
+        let rhs = || b.expect("binary scalar operand");
+        let nonzero = |e: &mut E, r| {
+            if need_scc { let z = e.word(0); Some(e.cmp(pred::NE,r,z)) } else { None }
+        };
+        match self {
+            Move | MoveImm => (a,None),
+            Not => {
+                let ones = e.word(u32::MAX);
+                let r = e.bin(Bin::Xor,a,ones);
+                (r,nonzero(e,r))
+            }
+            Logic(op,invert_rhs,invert_result) => {
+                let mut b = rhs();
+                if invert_rhs { let ones = e.word(u32::MAX); b = e.bin(Bin::Xor,b,ones); }
+                let mut r = e.bin(op,a,b);
+                if invert_result { let ones = e.word(u32::MAX); r = e.bin(Bin::Xor,r,ones); }
+                (r,nonzero(e,r))
+            }
+            Shift(op) => {
+                let mask = e.word(31);
+                let b = e.bin(Bin::And,rhs(),mask);
+                let r = e.bin(op,a,b);
+                (r,nonzero(e,r))
+            }
+            Add(_) | AddImm | Sub(_) => {
+                let b = rhs();
+                let sub = matches!(self,Sub(_));
+                let signed = matches!(self,Add(true)|AddImm|Sub(true));
+                let r = e.bin(if sub { Bin::Sub } else { Bin::Add },a,b);
+                let scc = if !need_scc { None } else if signed {
+                    // RDNA signed overflow: add when both operand signs
+                    // agree and the result differs; sub when they differ
+                    // and the result differs from the minuend. No LLVM nsw.
+                    let ar = e.bin(Bin::Xor,a,r);
+                    let other = if sub { e.bin(Bin::Xor,a,b) } else { e.bin(Bin::Xor,b,r) };
+                    let overflow = e.bin(Bin::And,ar,other);
+                    let zero = e.word(0);
+                    Some(e.cmp(pred::SLT,overflow,zero))
+                } else if sub {
+                    Some(e.cmp(pred::IULT,a,b))
+                } else {
+                    Some(e.cmp(pred::IULT,r,a))
+                };
+                (r,scc)
+            }
+            Mul | MulImm => (e.bin(Bin::Mul,a,rhs()),None),
+            MinMax(p) => {
+                let b = rhs();
+                let choose = e.cmp(p,a,b);
+                let r = e.select(choose,a,b);
+                (r,need_scc.then_some(choose))
+            }
+        }
+    }
+}
+
+trait Scalar32Emitter {
+    type Word: Copy;
+    type Condition: Copy;
+    fn word(&mut self, n: u32) -> Self::Word;
+    fn bin(&mut self, op: Bin, a: Self::Word, b: Self::Word) -> Self::Word;
+    fn cmp(&mut self, p: u8, a: Self::Word, b: Self::Word) -> Self::Condition;
+    fn select(&mut self, c: Self::Condition, a: Self::Word, b: Self::Word) -> Self::Word;
+}
+
+struct Scalar32Dxil<'m> {
+    module: &'m mut super::bitcode::Module,
+    block: usize,
+}
+impl Scalar32Emitter for Scalar32Dxil<'_> {
+    type Word = V;
+    type Condition = V;
+    fn word(&mut self,n:u32)->V { self.module.i32(n) }
+    fn bin(&mut self,op:Bin,a:V,b:V)->V { self.module.bin(self.block,op,a,b) }
+    fn cmp(&mut self,p:u8,a:V,b:V)->V { self.module.cmp(self.block,p,a,b) }
+    fn select(&mut self,c:V,a:V,b:V)->V { self.module.select(self.block,c,a,b) }
+}
+
+#[cfg(test)]
+mod nte2_scalar_production_tests {
+    use super::*;
+    struct Cpu;
+    impl Scalar32Emitter for Cpu {
+        type Word=u32;
+        type Condition=bool;
+        fn word(&mut self,n:u32)->u32 { n }
+        fn bin(&mut self,op:Bin,a:u32,b:u32)->u32 {
+            match op {
+                Bin::Add=>a.wrapping_add(b), Bin::Sub=>a.wrapping_sub(b),
+                Bin::Mul=>a.wrapping_mul(b), Bin::And=>a&b, Bin::Or=>a|b,
+                Bin::Xor=>a^b, Bin::Shl=>a<<b, Bin::LShr=>a>>b,
+                Bin::AShr=>((a as i32)>>b) as u32, _=>panic!("unexpected bin"),
+            }
+        }
+        fn cmp(&mut self,p:u8,a:u32,b:u32)->bool {
+            match p {
+                pred::NE=>a!=b, pred::IULT=>a<b, pred::IUGT=>a>b,
+                pred::SLT=>(a as i32)<(b as i32), pred::SGT=>(a as i32)>(b as i32),
+                _=>panic!("unexpected predicate"),
+            }
+        }
+        fn select(&mut self,c:bool,a:u32,b:u32)->u32 { if c {a}else{b} }
+    }
+
+    fn verify(a:u32,b:u32) {
+        let (sa,sb)=(a as i32,b as i32);
+        let (add,carry)=a.overflowing_add(b);
+        let (sub,borrow)=a.overflowing_sub(b);
+        let (sadd,overflow_add)=sa.overflowing_add(sb);
+        let (ssub,overflow_sub)=sa.overflowing_sub(sb);
+        let (addk,overflow_k)=sa.overflowing_add(b as i16 as i32);
+        let cases=[
+            ("s_mov_b32",a,None),("s_movk_i32",a as i16 as i32 as u32,None),
+            ("s_not_b32",!a,Some(!a!=0)),("s_and_b32",a&b,Some(a&b!=0)),
+            ("s_or_b32",a|b,Some(a|b!=0)),("s_xor_b32",a^b,Some(a^b!=0)),
+            ("s_andn2_b32",a&!b,Some(a&!b!=0)),("s_orn2_b32",a|!b,Some(a|!b!=0)),
+            ("s_nand_b32",!(a&b),Some(!(a&b)!=0)),("s_nor_b32",!(a|b),Some(!(a|b)!=0)),
+            ("s_xnor_b32",!(a^b),Some(!(a^b)!=0)),
+            ("s_lshl_b32",a.wrapping_shl(b),Some(a.wrapping_shl(b)!=0)),
+            ("s_lshr_b32",a.wrapping_shr(b),Some(a.wrapping_shr(b)!=0)),
+            ("s_ashr_i32",sa.wrapping_shr(b) as u32,Some(sa.wrapping_shr(b)!=0)),
+            ("s_add_u32",add,Some(carry)),("s_sub_u32",sub,Some(borrow)),
+            ("s_add_i32",sadd as u32,Some(overflow_add)),("s_sub_i32",ssub as u32,Some(overflow_sub)),
+            ("s_addk_i32",addk as u32,Some(overflow_k)),
+            ("s_mul_i32",a.wrapping_mul(b),None),
+            ("s_mulk_i32",a.wrapping_mul(b as i16 as i32 as u32),None),
+            ("s_min_u32",a.min(b),Some(a<b)),("s_max_u32",a.max(b),Some(a>b)),
+            ("s_min_i32",sa.min(sb) as u32,Some(sa<sb)),("s_max_i32",sa.max(sb) as u32,Some(sa>sb)),
+        ];
+        for (name,want,cc) in cases {
+            let op=Scalar32Op::decode(name).unwrap();
+            let first=if op==Scalar32Op::MoveImm {a as i16 as i32 as u32}else{a};
+            let second=if op.uses_imm() {b as i16 as i32 as u32}else{b};
+            let second=(!op.unary()).then_some(second);
+            assert_eq!(op.emit(&mut Cpu,first,second,true),(want,cc),"{name} {a:#x} {b:#x}");
+            assert_eq!(op.emit(&mut Cpu,first,second,false),(want,None),"{name} no SCC");
+        }
+    }
+    #[test]
+    fn edge_cases_and_randomized_scalar_alu() {
+        let edges=[0,1,2,31,32,63,64,0x7fff,0x8000,0x7fffffff,0x80000000,0xfffffffe,u32::MAX];
+        for a in edges { for b in edges { verify(a,b); } }
+        let mut seed=0x73ac2921u64;
+        for _ in 0..4096 {
+            seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            verify(seed as u32,(seed>>32) as u32);
+        }
+    }
+    #[test]
+    fn unsupported_operations_remain_legacy() {
+        for name in ["s_addc_u32","s_cselect_b32","s_mov_b64","s_and_saveexec_b64","s_barrier","v_add_u32"] {
+            assert!(Scalar32Op::decode(name).is_none());
+        }
+    }
 }

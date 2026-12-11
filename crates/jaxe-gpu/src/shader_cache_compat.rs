@@ -142,16 +142,18 @@ const FINGERPRINTS: [(&str, (usize, u64)); 10] = [
 mod tests {
     use super::*;
     #[test]
-    fn nte2_lower_reassembles_reviewed_source() {
+    fn nte2_production_lower_has_new_identity() {
         assert!(lower_manifest_matches());
-        let original = reconstruct_lower().expect("mechanical source split must be exact");
-        assert_eq!(fingerprint(&original), REVIEWED_LOWER_ORIGINAL);
-        assert!(lower_identity().0);
-        assert_eq!(shader_source(LOWER, false), original.as_str());
-        assert_eq!(shader_source(LOWER, true), original.as_str());
-        assert_eq!(previous_shader_source(LOWER), original.as_str());
-        assert_eq!(preview23_shader_source(LOWER), original.as_str());
+        assert!(reconstruct_lower().is_none(), "production rewrite is not a mechanical split");
+        assert!(!lower_identity().0);
+        assert!(lower_identity().1.starts_with("N_VICE_NTE2_LOWER_CHANGED:"));
+        assert_ne!(fingerprint(&lower_identity().1), REVIEWED_LOWER_ORIGINAL);
+        assert_eq!(shader_source(LOWER, false), lower_identity().1.as_str());
+        assert_eq!(shader_source(LOWER, true), lower_identity().1.as_str());
+        assert_eq!(previous_shader_source(LOWER), lower_identity().1.as_str());
+        assert_eq!(preview23_shader_source(LOWER), lower_identity().1.as_str());
         assert_eq!(lower_source("unrelated"), "unrelated");
+        assert!(!enabled());
     }
 
     #[test]
