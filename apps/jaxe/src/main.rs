@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
-const OPT_PATCH: &str = "0.6.0-preview.39";
+const OPT_PATCH: &str = "0.6.0-preview.40";
 
 #[derive(Parser)]
 #[command(

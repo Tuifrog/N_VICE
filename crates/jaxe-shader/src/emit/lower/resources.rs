@@ -19,14 +19,7 @@ impl<'a> Lower<'a> {
         let Some(rest) = name.strip_prefix("s_buffer_load_dword") else {
             return self.descriptor_data(inst, site);
         };
-        let count = match rest {
-            "" => 1,
-            "x2" => 2,
-            "x4" => 4,
-            "x8" => 8,
-            "x16" => 16,
-            _ => return Err("a scalar buffer load"),
-        };
+        let count=u32::from(memory_word_count(rest,false).ok_or("a scalar buffer load")?);
         let Some(Operand::Scalar { code, .. }) = *data else {
             return Err("a scalar buffer load");
         };
@@ -165,7 +158,7 @@ impl<'a> Lower<'a> {
             for k in 0..count {
                 let x = match constant {
                     Some(base) => {
-                        let byte = base + 4 * k;
+                        let byte = base.wrapping_add(4 * k);
                         let row = match rows.get(&(byte >> 4)) {
                             Some(&r) => r,
                             None => {
@@ -192,7 +185,7 @@ impl<'a> Lower<'a> {
         for k in 0..count {
             let x = match constant {
                 Some(base) => {
-                    let byte = base + 4 * k;
+                    let byte = base.wrapping_add(4 * k);
                     let row = match rows.get(&(byte >> 4)) {
                         Some(&r) => r,
                         None => {
@@ -243,14 +236,8 @@ impl<'a> Lower<'a> {
         else {
             return Err("a scalar memory read as data");
         };
-        let count = match inst.name().strip_prefix("s_load_dword") {
-            Some("") => 1u32,
-            Some("x2") => 2,
-            Some("x4") => 4,
-            Some("x8") => 8,
-            Some("x16") => 16,
-            _ => return Err("a scalar memory read as data"),
-        };
+        let count=u32::from(inst.name().strip_prefix("s_load_dword")
+            .and_then(|s|memory_word_count(s,false)).ok_or("a scalar memory read as data")?);
         // How the program uses the descriptor tells the view's kind: an image or buffer
         // instruction before a scalar buffer load, which reads any buffer.
         let x = self.x;
@@ -537,14 +524,8 @@ impl<'a> Lower<'a> {
         else {
             return Err("a scalar load");
         };
-        let count = match inst.name().strip_prefix("s_load_dword") {
-            Some("") => 1u32,
-            Some("x2") => 2,
-            Some("x4") => 4,
-            Some("x8") => 8,
-            Some("x16") => 16,
-            _ => return Err("a scalar load from the code"),
-        };
+        let count=u32::from(inst.name().strip_prefix("s_load_dword")
+            .and_then(|s|memory_word_count(s,false)).ok_or("a scalar load from the code")?);
         let c = self.cur;
         let mut addr = self.s.m.i32(a.offset);
         if let Some(value) = a.dynamic {

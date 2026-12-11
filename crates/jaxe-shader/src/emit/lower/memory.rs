@@ -19,6 +19,14 @@ impl<'a> Lower<'a> {
         (sum, hi)
     }
 
+    // Unsigned register offset; carry propagates into the high address word.
+    fn address_plus_unsigned(&mut self,lo:V,hi:V,offset:V)->(V,V) {
+        let c=self.cur;
+        let (sum,carry)=self.add_sub_carry(c,true,lo,offset,None);
+        let carry=self.s.m.cast(c,Cast::ZExt,carry,self.s.t.i32);
+        (sum,self.s.m.bin(c,Bin::Add,hi,carry))
+    }
+
     /// Title memory at the 40-bit address `lo`, `hi` (`shader.rs`
     /// `SLOT_MEMORY`): the handle of the raw view of the host copy holding
     /// it and the byte in that view. A page without a copy reads zeros
@@ -124,37 +132,19 @@ impl<'a> Lower<'a> {
         let (lo, hi) = (word(self, 0)?, word(self, 1)?);
         let (lo, hi) = self.address_plus(lo, hi, i32::from(*offset));
         let guard = self.guard(b, i)?;
-        let (i32t, res, void) = (self.s.t.i32, self.s.t.res_ret, self.s.t.void);
+        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         let iu = self.s.m.undef(i32t);
         let align = self.s.m.i32(4);
         let name = inst.name();
-        let count = |rest: &str| match rest {
-            "dword" => Ok(1u8),
-            "dwordx2" => Ok(2),
-            "dwordx3" => Ok(3),
-            "dwordx4" => Ok(4),
-            _ => Err(name),
-        };
+        let count=|rest:&str| rest.strip_prefix("dword").and_then(|s| memory_word_count(s,true)).filter(|&n|n<=4).ok_or(name);
         if let Some(rest) = name.strip_prefix("global_load_") {
             let n = count(rest)?;
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
-            let (h, byte) = self.memory(lo, hi, guard);
-            let c = self.cur;
-            let mask = self.s.m.i8((1u8 << n) - 1);
-            let r = self.s.op(
-                c,
-                "rawBufferLoad.f32",
-                Attr::ReadOnly,
-                res,
-                139,
-                &[h, byte, iu, mask, align],
-            );
-            for k in 0..n {
-                let x = self.s.m.extract(c, r, u32::from(k));
-                let x = self.as_int(x);
-                self.write(inst, Reg::V(reg + k), x, guard);
+            let words=self.memory_load_words(lo,hi,n,guard);
+            for (k,x) in words.into_iter().enumerate() {
+                self.write(inst,Reg::V(reg+k as u8),x,guard);
             }
             return Ok(());
         }
@@ -162,16 +152,7 @@ impl<'a> Lower<'a> {
             let n = count(rest)?;
             let d = data.as_ref().ok_or("global store data")?;
             let vals = self.vgprs(inst, d, n)?;
-            let (h, byte) = self.memory(lo, hi, guard);
-            let mut args = vec![h, byte, iu];
-            args.extend(&vals);
-            args.resize(3 + 4, iu);
-            args.push(self.s.m.i8((1u8 << n) - 1));
-            args.push(align);
-            let at = self.begin_guarded(guard);
-            self.s
-                .op(self.cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
-            self.end_guarded(at, &[]);
+            self.memory_store_words(lo,hi,&vals,guard);
             return Ok(());
         }
         let Some(op) = name.strip_prefix("global_atomic_") else {
@@ -283,6 +264,85 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    // A batched raw access may not assume that consecutive guest pages
+    // are backed by consecutive bytes of a single host resource. Preserve
+    // the one-descriptor fast path for accesses wholly in one 64 KiB page.
+    fn memory_words_fit(&mut self,lo:V,n:u8)->V {
+        let c=self.cur;
+        let mask=self.s.m.i32(0xffff);
+        let within=self.s.m.bin(c,Bin::And,lo,mask);
+        let limit=self.s.m.i32(memory_last_start(n));
+        self.s.m.cmp(c,pred::IULE,within,limit)
+    }
+
+    fn memory_raw_load(&mut self,lo:V,hi:V,n:u8,guard:Option<V>)->Vec<V> {
+        let (h,byte)=self.memory(lo,hi,guard);
+        let c=self.cur;
+        let (iu,mask,align)=(self.s.m.undef(self.s.t.i32),self.s.m.i8((1u8<<n)-1),self.s.m.i32(4));
+        let r=self.s.op(c,"rawBufferLoad.f32",Attr::ReadOnly,self.s.t.res_ret,139,&[h,byte,iu,mask,align]);
+        (0..n).map(|k| {
+            let x=self.s.m.extract(c,r,u32::from(k));
+            self.as_int(x)
+        }).collect()
+    }
+
+    fn memory_load_words(&mut self,lo:V,hi:V,n:u8,guard:Option<V>)->Vec<V> {
+        debug_assert!((1..=4).contains(&n));
+        if n==1 {return self.memory_raw_load(lo,hi,n,guard);}
+        let fits=self.memory_words_fit(lo,n);
+        let (fast,split,join)=(self.s.m.new_block(),self.s.m.new_block(),self.s.m.new_block());
+        self.s.m.terminate(self.cur,Term::CondBr(fits,fast,split));
+        self.cur=fast;
+        let a=self.memory_raw_load(lo,hi,n,guard);
+        let fast_end=self.cur;
+        self.s.m.terminate(fast_end,Term::Br(join));
+        self.cur=split;
+        let mut b=Vec::with_capacity(usize::from(n));
+        for k in 0..n {
+            let (l,h)=self.address_plus(lo,hi,4*i32::from(k));
+            b.push(self.memory_raw_load(l,h,1,guard)[0]);
+        }
+        let split_end=self.cur;
+        self.s.m.terminate(split_end,Term::Br(join));
+        self.cur=join;
+        a.into_iter().zip(b).map(|(a,b)| {
+            let v=self.s.m.phi(join,self.s.t.i32);
+            self.s.m.set_phi(v,vec![(a,fast_end),(b,split_end)]);
+            v
+        }).collect()
+    }
+
+    fn memory_raw_store(&mut self,lo:V,hi:V,values:&[V],guard:Option<V>) {
+        let (h,byte)=self.memory(lo,hi,guard);
+        let iu=self.s.m.undef(self.s.t.i32);
+        let mut args=vec![h,byte,iu];
+        args.extend_from_slice(values);
+        args.resize(7,iu);
+        args.push(self.s.m.i8((1u8<<values.len())-1));
+        args.push(self.s.m.i32(4));
+        let at=self.begin_guarded(guard);
+        self.s.op(self.cur,"rawBufferStore.i32",Attr::NoUnwind,self.s.t.void,140,&args);
+        self.end_guarded(at,&[]);
+    }
+
+    fn memory_store_words(&mut self,lo:V,hi:V,values:&[V],guard:Option<V>) {
+        debug_assert!((1..=4).contains(&values.len()));
+        if values.len()==1 {self.memory_raw_store(lo,hi,values,guard);return;}
+        let fits=self.memory_words_fit(lo,values.len() as u8);
+        let (fast,split,join)=(self.s.m.new_block(),self.s.m.new_block(),self.s.m.new_block());
+        self.s.m.terminate(self.cur,Term::CondBr(fits,fast,split));
+        self.cur=fast;
+        self.memory_raw_store(lo,hi,values,guard);
+        self.s.m.terminate(self.cur,Term::Br(join));
+        self.cur=split;
+        for (k,&v) in values.iter().enumerate() {
+            let (l,h)=self.address_plus(lo,hi,4*k as i32);
+            self.memory_raw_store(l,h,&[v],guard);
+        }
+        self.s.m.terminate(self.cur,Term::Br(join));
+        self.cur=join;
+    }
+
     /// `s_load_dword*` from title memory by address (`resource::MEMORY`):
     /// the SGPR pair plus the instruction's offsets.
     fn memory_smem(&mut self, inst: &Inst) -> Result<(), Why> {
@@ -296,52 +356,62 @@ impl<'a> Lower<'a> {
         else {
             return Err("a scalar load from memory");
         };
-        let count = match inst.name().strip_prefix("s_load_dword") {
-            Some("") => 1u8,
-            Some("x2") => 2,
-            Some("x4") => 4,
-            Some("x8") => 8,
-            Some("x16") => 16,
-            _ => return Err("a scalar memory access by address"),
-        };
+        let count=inst.name().strip_prefix("s_load_dword").and_then(|s|memory_word_count(s,false))
+            .ok_or("a scalar memory access by address")?;
         let word = |l: &mut Self, k: u8| -> Result<V, Why> {
             let v = inst.read(Reg::S(base + k)).ok_or("an address not in SGPRs")?;
             l.i32_of(v)
         };
         let (mut lo, mut hi) = (word(self, 0)?, word(self, 1)?);
-        let c = self.cur;
-        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
-            // An offset register counts up from the address.
-            let so = self.operand(inst, &soffset)?;
-            let sum = self.s.m.bin(c, Bin::Add, lo, so);
-            let carry = self.s.m.cmp(c, pred::IULT, sum, lo);
-            let carry = self.s.m.cast(c, Cast::ZExt, carry, i32t);
-            hi = self.s.m.bin(c, Bin::Add, hi, carry);
-            lo = sum;
+            let so=self.operand(inst,&soffset)?;
+            (lo,hi)=self.address_plus_unsigned(lo,hi,so);
         }
-        let (iu, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
+        let (lo,hi)=self.address_plus(lo,hi,offset);
         for first in (0..count).step_by(4) {
-            let n = (count - first).min(4);
-            let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
-            let (h, byte) = self.memory(lo, hi, None);
-            let c = self.cur;
-            let mask = self.s.m.i8((1u8 << n) - 1);
-            let r = self.s.op(
-                c,
-                "rawBufferLoad.f32",
-                Attr::ReadOnly,
-                res,
-                139,
-                &[h, byte, iu, mask, align],
-            );
-            for k in 0..n {
-                let x = self.s.m.extract(c, r, u32::from(k));
-                let x = self.as_int(x);
-                self.write(inst, Reg::S(code + first + k), x, None);
+            let n=(count-first).min(4);
+            let (lo,hi)=self.address_plus(lo,hi,4*i32::from(first));
+            for (k,x) in self.memory_load_words(lo,hi,n,None).into_iter().enumerate() {
+                self.write(inst,Reg::S(code+first+k as u8),x,None);
             }
         }
         Ok(())
     }
 
+}
+
+
+// Scalar dword loads accept 1,2,4,8,16; vector global loads also accept x3.
+fn memory_word_count(s:&str,vector:bool)->Option<u8> {
+    Some(match s {
+        ""=>1,"x2"=>2,"x3" if vector=>3,"x4"=>4,
+        "x8" if !vector=>8,"x16" if !vector=>16,_=>return None,
+    })
+}
+fn memory_last_start(n:u8)->u32 { (1<<16)-4*u32::from(n) }
+
+#[cfg(test)]
+mod nte2_memory_tests {
+    use super::*;
+    #[test]
+    fn page_batched_transfer_boundary() {
+        for n in 1..=4u8 {
+            for lo in 0..65536u32 {
+                assert_eq!(lo<=memory_last_start(n),
+                    u64::from(lo)+u64::from(n)*4<=65536);
+            }
+        }
+        assert_eq!(memory_last_start(4),0xfff0);
+        assert_eq!(memory_last_start(2),0xfff8);
+    }
+    #[test]
+    fn scalar_vector_widths() {
+        for (s,n) in [("",1),("x2",2),("x4",4),("x8",8),("x16",16)] {
+            assert_eq!(memory_word_count(s,false),Some(n));
+        }
+        assert_eq!(memory_word_count("x3",false),None);
+        assert_eq!(memory_word_count("x3",true),Some(3));
+        assert_eq!(memory_word_count("x8",true),None);
+        assert_eq!(memory_word_count("x0",false),None);
+    }
 }

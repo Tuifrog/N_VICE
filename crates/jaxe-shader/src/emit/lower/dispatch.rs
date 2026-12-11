@@ -68,9 +68,7 @@ impl<'a> Lower<'a> {
             // the two host waves of a console wave meet before each LDS access: what the other
             // half wrote is visible, and what it still reads is not overwritten
             self.meets.push(b);
-            let mode = self.s.m.i32(MEETING_MODE);
-            let void = self.s.t.void;
-            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+            self.emit_barrier(self.cur,BarrierScope::GroupLds);
         }
         if let Some(live) = live {
             // AMD BVH structure builder atomic ordering (ported from GPL-3.0 code;
@@ -131,12 +129,9 @@ impl<'a> Lower<'a> {
                 // host, and NVIDIA's waits for every thread; the console's
                 // barrier is the wave's, and a wave that ended is not
                 // waited for.
-                let mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
                 self.meets.push(b);
-                let mode = self.s.m.i32(mode);
-                let void = self.s.t.void;
-                self.s
-                    .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+                let scope=if self.writes_uavs {BarrierScope::GroupLdsUav} else {BarrierScope::GroupLds};
+                self.emit_barrier(self.cur,scope);
                 Ok(())
             }
             Fields::Sopp { .. } => Ok(()),
@@ -163,8 +158,7 @@ impl<'a> Lower<'a> {
         if counts_here && r.is_ok() {
             // a group barrier of its own, whatever became of the title's (left out, fences
             // only, or waves ordered by other means): the request in shared memory is seen
-            let (mode, void) = (self.s.m.i32(1 | 8), self.s.t.void);
-            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+            self.emit_barrier(self.cur,BarrierScope::GroupLds);
             self.mesh_counts_now();
         }
         match r {
@@ -258,21 +252,23 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    fn emit_barrier(&mut self,block:usize,scope:BarrierScope) {
+        let mode=self.s.m.i32(scope.mode());
+        let void=self.s.t.void;
+        self.s.op(block,"barrier",Attr::NoDuplicate,void,80,&[mode]);
+    }
+
     /// The two host waves of a console wave meet (a group barrier with a shared-memory
     /// fence): LDS writes before are seen by reads after.
     fn lds_meeting(&mut self) {
         self.meets.push(self.cur_ir);
-        let mode = self.s.m.i32(MEETING_MODE);
-        let void = self.s.t.void;
-        self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        self.emit_barrier(self.cur,BarrierScope::GroupLds);
     }
 
     /// UAV device memory fence (`dx.op.barrier` mode `2`): makes prior buffer
     /// writes visible across all thread groups before subsequent accesses.
     fn memory_fence(&mut self) {
-        let mode = self.s.m.i32(2);
-        let void = self.s.t.void;
-        self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        self.emit_barrier(self.cur,BarrierScope::DeviceUav);
     }
 
     /// Whether `v` is a register no program reads as a number: a descriptor dword without
@@ -368,4 +364,37 @@ impl<'a> Lower<'a> {
         v.is_some_and(|v| self.x.st.masks.contains_key(&v))
     }
 
+}
+
+
+#[derive(Clone,Copy)]
+enum BarrierScope { GroupLds, GroupLdsUav, DeviceUav }
+impl BarrierScope {
+    fn mode(self)->u32 {
+        match self {
+            Self::GroupLds=>MEETING_MODE,
+            Self::GroupLdsUav=>1|2|8,
+            Self::DeviceUav=>2,
+        }
+    }
+}
+fn uav_write_name(name:&str,flat:bool)->bool {
+    if flat {name.starts_with("global_store_") || name.starts_with("global_atomic_")}
+    else {name.contains("store") || name.contains("atomic")}
+}
+#[cfg(test)]
+mod nte2_barrier_tests {
+    use super::*;
+    #[test]
+    fn global_writes_need_uav_visibility() {
+        assert!(uav_write_name("global_store_dwordx4",true));
+        assert!(uav_write_name("global_atomic_add",true));
+        assert!(!uav_write_name("global_load_dword",true));
+        assert!(!uav_write_name("flat_store_dword",true));
+        assert!(uav_write_name("buffer_store_dword",false));
+        assert!(uav_write_name("image_atomic_add",false));
+        assert_eq!(BarrierScope::GroupLds.mode(),1|8);
+        assert_eq!(BarrierScope::GroupLdsUav.mode(),1|2|8);
+        assert_eq!(BarrierScope::DeviceUav.mode(),2);
+    }
 }

@@ -1,6 +1,6 @@
 # N_VICE
 
-Development preview 0.6.0-preview.39. Unofficial fork of JAXE. Licensed under GPL-3.0-or-later; see LICENSE, README.upstream.md and third-party notices. Use synthetic or authorized workloads. Historical development reports remain in prior source archives.
+Development preview 0.6.0-preview.40. Unofficial fork of JAXE. Licensed under GPL-3.0-or-later; see LICENSE, README.upstream.md and third-party notices. Use synthetic or authorized workloads. Historical development reports remain in prior source archives.
 
 ## Build (Windows x64 / MSVC)
 
@@ -11,7 +11,7 @@ powershell -ExecutionPolicy Bypass -File .\release\Build-N_VICE.ps1
 .\release\bin\N_VICE.exe opt-version
 ```
 
-Expected identity: `JAXE_OPT_VERSION=0.6.0-preview.39`. Launch `release/N_VICE Launcher.cmd`. The bundled runtime DLLs and shader snapshots originate from the user-supplied binary JAXE v2026.12.06.13 archive. The executable is built locally; the build helper copies newly built replacement shaders. Original artwork is retained in assets/TG.webp and release/N_VICE.ico. Third-party licenses apply; verify redistribution rights before publishing. No original executable, saves or optional mod menu are bundled.
+Expected identity: `JAXE_OPT_VERSION=0.6.0-preview.40`. Launch `release/N_VICE Launcher.cmd`. The bundled runtime DLLs and shader snapshots originate from the user-supplied binary JAXE v2026.12.06.13 archive. The executable is built locally; the build helper copies newly built replacement shaders. Original artwork is retained in assets/TG.webp and release/N_VICE.ico. Third-party licenses apply; verify redistribution rights before publishing. No original executable, saves or optional mod menu are bundled.
 
 ## Preview 15 — consolidated launcher and memory policy
 
@@ -156,3 +156,10 @@ Run `cargo test --locked --release --target x86_64-pc-windows-msvc -p jaxe-shade
 ## Preview 39 — NTE2 four-track production batch
 
 1. SALU: four shift-add operations moved into the typed recipe, preserving the existing unsigned overflow rule and testing against wide arithmetic. 2. VALU: 16 integer opcodes now use the shared recipe, preserving operand read order, REV semantics, SDWA/DPP and existing guarded writes. 3. EXEC/VCC: numeric lane-mask extraction now shares a testable lowering recipe; wave selection, exchange and structural masks are unchanged. 4. Mesh: static vertex/primitive/index bounds use a checked XYZ group product, zero output limits are guarded, and primitive initialization uses the same flattened group size. Exact dynamic output counts, descriptor ownership and GPU crash root cause remain unresolved. This is not a replacement of all four subsystems. Existing cache source fingerprints deliberately change; no stale DXIL reuse, no cache deletion, no new launcher settings. Run `cargo test --locked --release --target x86_64-pc-windows-msvc -p jaxe-shader --lib nte2_` and the GPU cache compatibility tests before building. Windows compilation and GPU execution are not verified here.
+
+
+## Preview 40 — NTE2 memory and synchronization batch
+
+1. SMEM: shared typed dword width selection, unsigned SGPR address offset carry, wrapping constant offsets, page-aware title-memory scalar reads. 2. VMEM: global dwordx2/x3/x4 reads and writes preserve the batched fast path within a 64 KiB page and resolve individual dwords when a transfer crosses a page. Single-dword accesses retain the old path; sub-dword misalignment and other VMEM paths are not rewritten. 3. LDS: constrain guest accesses to guest allocation, excluding internal exchange scratch; invalid reads select zero, invalid writes/atomics do not execute, inactive destination lanes retain their values. Naturally aligned accesses assumed as before. 4. Barriers: typed group LDS/UAV and device UAV emission, include global stores/atomics in existing UAV visibility decisions; preserve barrier placement and elision. CPU helper tests cover page boundary, width, LDS limit and barrier mode, not DXIL/GPU correctness. New control flow and bounds checks may cost GPU time; benchmark on warm cache. Existing cache fingerprints change intentionally, selective reuse deferred until dependency-level proof; do not delete prior caches. No new launcher options. Windows compilation and GPU stability not verified.
+
+Run `cargo test --locked --release --target x86_64-pc-windows-msvc -p jaxe-shader --lib nte2_` and the GPU cache compatibility tests. Keep AMD Crash Fix Auto. Compare matched warm-cache sessions and DRED signatures.

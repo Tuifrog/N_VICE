@@ -177,9 +177,7 @@ impl<'a> Lower<'a> {
     /// A group barrier with an LDS fence in `block`.
     fn group_sync(&mut self, block: usize) {
         self.meets.push(self.ir_block(block));
-        let mode = self.s.m.i32(MEETING_MODE);
-        let void = self.s.t.void;
-        self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        self.emit_barrier(block,BarrierScope::GroupLds);
     }
 
     /// The IR block whose lowering made DXIL block `block`: the block being lowered, or an

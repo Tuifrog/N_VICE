@@ -131,34 +131,40 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg), r, guard);
             return Ok(());
         }
-        if self.s.lds_dwords == 0 {
+        let guest_words=match &self.x.native.io {
+            StageIo::Cs(cs)=> {
+                let n=cs.lds_bytes()/4;
+                super::by_hash::current_lowering().own_barriers.map_or(n,|own|n.min(own))
+            }
+            StageIo::Ms(ms)=>ms.lds_bytes.div_ceil(4),
+            _=>0,
+        }.min(self.s.lds_dwords);
+        if guest_words==0 {
             return Err("LDS the program does not allocate");
         }
-        let a = self.vgprs(inst, addr.as_ref().ok_or("an LDS address")?, 1)?[0];
-        // A read is a load every lane that gets here makes, whose result a lane outside EXEC
-        // drops (`write`): such a lane's address register holds whatever it last got (a
-        // texel's float bits in CS_ScanMip0 at 0x424), and the load would follow it out of
-        // the group's memory. A console wave run as two host waves has its skips left out so
-        // that every lane walks to the barriers, which puts many lanes there outside EXEC:
-        // for the programs named ([`with_idle_lds_reads`]) they read dword 0 instead.
-        let idle = match guard {
-            Some(g) if IDLE_LDS_READS.get() && name.starts_with("ds_read") => Some(g),
-            _ => None,
-        };
-        // shortcut: LDS addresses are taken as dword-aligned and in bounds
-        // (out-of-bounds console accesses read 0 and drop writes).
-        let dword = |l: &mut Self, bytes: u32| -> V {
-            let c = l.cur;
-            let o = l.s.m.i32(bytes);
-            let at = l.s.m.bin(c, Bin::Add, a, o);
-            let two = l.s.m.i32(2);
-            let mut index = l.s.m.bin(c, Bin::LShr, at, two);
-            if let Some(g) = idle {
-                let z = l.s.m.i32(0);
-                index = l.s.m.select(c, g, index, z);
-            }
-            let lds = l.s.lds();
-            l.s.m.element(c, lds, index)
+        let a=self.vgprs(inst,addr.as_ref().ok_or("an LDS address")?,1)?[0];
+        // Use only guest LDS words, never the translator's exchange/counter
+        // scratch. A wrapped or out-of-range byte address cannot reach a
+        // host pointer outside the group allocation. Reads use a safe
+        // index and select zero; stores/atomics execute only in bounds.
+        let dword=|l:&mut Self,bytes:u32,access_bytes:u32|->(V,V) {
+            let c=l.cur;
+            let off=l.s.m.i32(bytes);
+            let at=l.s.m.bin(c,Bin::Add,a,off);
+            let limit=l.s.m.i32(lds_last_start(guest_words,access_bytes));
+            let within=l.s.m.cmp(c,pred::IULE,at,limit);
+            let no_wrap=l.s.m.cmp(c,pred::IUGE,at,a);
+            let valid=l.s.m.bin(c,Bin::And,within,no_wrap);
+            let two=l.s.m.i32(2);
+            let index=l.s.m.bin(c,Bin::LShr,at,two);
+            let zero=l.s.m.i32(0);
+            let active=match guard {
+                Some(g)=>l.s.m.bin(c,Bin::And,g,valid),
+                None=>valid,
+            };
+            let safe=l.s.m.select(c,active,index,zero);
+            let lds=l.s.lds();
+            (l.s.m.element(c,lds,safe),active)
         };
         let width = |n: &str| match n.rsplit('_').next() {
             Some("b64") => 2,
@@ -192,7 +198,7 @@ impl<'a> Lower<'a> {
                 || name.ends_with("_d16_hi")
         });
         if let Some(bits) = sub {
-            let p = dword(self, offset);
+            let (p,valid)=dword(self,offset,bits/8);
             let o = self.s.m.i32(offset);
             let at = self.s.m.bin(c, Bin::Add, a, o);
             let three = self.s.m.i32(3);
@@ -201,7 +207,9 @@ impl<'a> Lower<'a> {
             let mask = self.s.m.i32((1u32 << bits) - 1);
             if name.starts_with("ds_read") {
                 let reg = dst_reg.ok_or("an LDS read result")?;
-                let w = self.s.m.load(c, p);
+                let w=self.s.m.load(c,p);
+                let zero=self.s.m.i32(0);
+                let w=self.s.m.select(c,valid,w,zero);
                 let x = self.s.m.bin(c, Bin::LShr, w, sh);
                 let x = if base.contains("_i") {
                     let k = self.s.m.i32(32 - bits);
@@ -244,7 +252,7 @@ impl<'a> Lower<'a> {
                 let ones = self.s.m.i32(u32::MAX);
                 let keep = self.s.m.bin(c, Bin::Xor, m, ones);
                 use super::bitcode::Rmw;
-                let at = self.begin_guarded(guard);
+                let at = self.begin_guarded(Some(valid));
                 self.s.m.atomic(self.cur, Rmw::And, p, keep);
                 self.s.m.atomic(self.cur, Rmw::Or, p, x);
                 self.end_guarded(at, &[]);
@@ -263,8 +271,10 @@ impl<'a> Lower<'a> {
             let mut n = 0;
             for (off, w) in elements {
                 for k in 0..w {
-                    let p = dword(self, off + 4 * k);
-                    let x = self.s.m.load(self.cur, p);
+                    let (p,valid)=dword(self,off+4*k,4);
+                    let x=self.s.m.load(self.cur,p);
+                    let zero=self.s.m.i32(0);
+                    let x=self.s.m.select(self.cur,valid,x,zero);
                     self.write(inst, Reg::V(reg + n), x, guard);
                     n += 1;
                 }
@@ -279,7 +289,8 @@ impl<'a> Lower<'a> {
             } else {
                 return Err("an LDS write of bytes or halves");
             };
-            if let Some((first, constants)) = self.first_thread_init(b, i, addr.as_ref(), data, &elements) {
+            if let Some((first, constants)) = self.first_thread_init(b, i, addr.as_ref(), data, &elements)
+                .filter(|(_,xs)|xs.iter().all(|&(bytes,_)|bytes/4<guest_words)) {
                 let at = self.begin_guarded(Some(first));
                 for (bytes, x) in constants {
                     let (index, x) = (self.s.m.i32(bytes / 4), self.s.m.i32(x));
@@ -297,12 +308,12 @@ impl<'a> Lower<'a> {
                     stores.push((off + 4 * k as u32, x));
                 }
             }
-            let at = self.begin_guarded(guard);
-            for (off, x) in stores {
-                let p = dword(self, off);
-                self.s.m.store(self.cur, p, x);
+            for (off,x) in stores {
+                let (p,valid)=dword(self,off,4);
+                let at=self.begin_guarded(Some(valid));
+                self.s.m.store(self.cur,p,x);
+                self.end_guarded(at,&[]);
             }
-            self.end_guarded(at, &[]);
             return Ok(());
         }
         // Atomics: the old value returns with `_rtn`.
@@ -335,13 +346,20 @@ impl<'a> Lower<'a> {
             Some((_, v)) => self.i32_of(v).unwrap_or(self.s.m.i32(0)),
             None => self.s.m.i32(0),
         };
-        let p = dword(self, offset);
+        let (p,valid)=dword(self,offset,4);
+        // Inactive lanes retain the destination. Active OOB atomics return
+        // zero without touching either guest LDS or internal scratch.
+        let zero=self.s.m.i32(0);
+        let outside=match guard {
+            Some(g)=>self.s.m.select(self.cur,g,zero,outside),
+            None=>zero,
+        };
         if let Some(max) = match op.as_str() {
             "max_f32" => Some(true),
             "min_f32" => Some(false),
             _ => None,
         } {
-            let at = self.begin_guarded(guard);
+            let at = self.begin_guarded(Some(valid));
             let r = self.lds_float_min_max(p, v0, max);
             let r = self.end_guarded(at, &[(r, outside)])[0];
             if let Some(reg) = dst_reg {
@@ -349,7 +367,7 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        let at = self.begin_guarded(guard);
+        let at = self.begin_guarded(Some(valid));
         let r = match rmw {
             Some(Rmw::Add) if super::by_hash::current_lowering().exchanged_adds => self.lds_exchanged_add(p, v0),
             Some(op) => self.s.m.atomic(self.cur, op, p, v0),
@@ -469,4 +487,23 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, sd, qd, r)
     }
 
+}
+
+
+fn lds_last_start(words:u32,bytes:u32)->u32 {
+    words.saturating_mul(4).saturating_sub(bytes)
+}
+#[cfg(test)]
+mod nte2_lds_bounds_tests {
+    use super::*;
+    #[test]
+    fn guest_lds_end_excludes_scratch() {
+        for words in [1,16,8192,16384] {
+            for bytes in [1,2,4] {
+                let last=lds_last_start(words,bytes);
+                assert_eq!(last+bytes,words*4);
+                assert!(last<words*4);
+            }
+        }
+    }
 }

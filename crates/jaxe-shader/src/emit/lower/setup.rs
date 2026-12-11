@@ -38,9 +38,10 @@ impl<'a> Lower<'a> {
         }
         s.ordered_views = super::by_hash::current_lowering().ordered_views;
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
-        let writes_uavs = insts().any(|i| {
-            matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
-                && (i.name().contains("store") || i.name().contains("atomic"))
+        let writes_uavs = insts().any(|i| match &i.fields {
+            Fields::Image { .. } | Fields::Buffer { .. } => uav_write_name(i.name(),false),
+            Fields::Flat { .. } => uav_write_name(i.name(),true),
+            _=>false,
         });
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
