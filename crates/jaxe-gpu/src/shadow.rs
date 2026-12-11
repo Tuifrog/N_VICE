@@ -4618,8 +4618,13 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     };
     if let Some(shadow) = map.get(&(start, len)) {
         if shadow.owned == owned {
-            note(shadow);
-            return Some(shadow.clone());
+            let still_valid=if owned {crate::regions::owned(start as usize,len as usize)}
+                else {!crate::regions::touches_owned(start as usize,len as usize)};
+            if still_valid {
+                note(shadow);
+                return Some(shadow.clone());
+            }
+            return None;
         }
         // Do not return a cached copy from the opposite ownership class.
         // Existing GPU users keep their references through retirement.
@@ -4634,6 +4639,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     if owned {
         crate::regions::refused(crate::regions::Refused::Window, address as usize, (end - address) as usize);
         let shadow = Arc::new(Shadow::owned_copy(start, len, true)?);
+        if !crate::regions::owned(start as usize,len as usize) { return None; }
         note(&shadow);
         map.insert((start, len), shadow.clone());
         crate::descriptor::stage::changed(start, start + len);
@@ -4666,6 +4672,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     shadow.window = true;
     shadow.mapped = is_mapped;
     let shadow = Arc::new(shadow);
+    if crate::regions::touches_owned(start as usize,len as usize) { return None; }
     note(&shadow);
     map.insert((start, len), shadow.clone());
     crate::descriptor::stage::changed(start, start + len);

@@ -448,6 +448,7 @@ fn loose_plan(map:&BTreeMap<usize,(usize,Owner)>,lo:usize,hi:usize,at:usize,end:
     }
     let aligned=|n:usize,k:usize|n.checked_add(k-1).map(|v|v&!(k-1));
     let from=aligned(from,0x10000).filter(|&v|v<=at)
+        .or_else(|| (!unsized).then(||aligned(from,256)).flatten().filter(|&v|v<=at))
         .or_else(|| (!unsized).then(||aligned(from,16)).flatten().filter(|&v|v<=at));
     match from {
         Some(from) if from<=at && to>=end => LoosePlan::Mirrored(from,to),
@@ -466,6 +467,8 @@ mod nte2_loose_window_tests {
         let mut map=BTreeMap::new();
         map.insert(0x110000,(0x118010,Owner::Taken));
         assert_eq!(loose_plan(&map,0x100000,0x200000,0x119000,0x119100,false),
+            LoosePlan::Mirrored(0x118100,0x200000));
+        assert_eq!(loose_plan(&map,0x100000,0x200000,0x118020,0x118030,false),
             LoosePlan::Mirrored(0x118010,0x200000));
         assert_eq!(loose_plan(&map,0x100000,0x200000,0x119000,0x119001,true),LoosePlan::Conflict);
         assert_eq!(loose_plan(&map,0x100000,0x200000,0x117000,0x119000,false),LoosePlan::Conflict);

@@ -3100,9 +3100,11 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
-            let size = constant_bytes(size);
-            if size == 0 { return None; }
+            let rounded = constant_bytes(size);
+            if rounded == 0 { return None; }
+            // Keep the same lookup extent as the refresh/binding path.
             let shadow = crate::shadow::find(address, u64::from(size))?;
+            let size = rounded;
             let offset = shadow.offset_in(address)?;
             let width = shadow.host_shape().0;
             if offset.checked_add(u64::from(size)).is_none_or(|end| end > width) {
