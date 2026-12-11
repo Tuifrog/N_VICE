@@ -1020,40 +1020,38 @@ impl Module {
         let fixed = (passes & FIXED != 0).then(|| !self.stores_to_buffers());
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
-        // Joins of one value: until none is left (one gone can leave
-        // another with one value).
+        // Keep only unresolved phi candidates, in the original dominator
+        // order. The same substitutions become visible in the same order
+        // within each sweep; resolved candidates never need another visit.
         if passes & FOLD != 0 {
+            let mut pending: Vec<u32> = tree.order.iter()
+                .flat_map(|&b| self.blocks[b].phis.iter().copied()).collect();
             let mut again = true;
-            while again {
+            while again && !pending.is_empty() {
                 again = false;
-                for &b in &tree.order {
-                    for &p in &self.blocks[b].phis {
-                        if repl[p as usize].is_some() {
-                            continue;
-                        }
-                        let Op::Phi(incoming) = &self.insts[p as usize].op else {
-                            continue;
-                        };
-                        let mut one = None;
-                        let mut same = true;
-                        for &(v, _) in incoming {
-                            let v = resolve(&mut repl, v);
-                            if v == V::Inst(p) {
-                                continue;
-                            }
-                            match one {
-                                None => one = Some(v),
-                                Some(o) if o == v => {}
-                                Some(_) => same = false,
-                            }
-                        }
-                        if let (true, Some(v)) = (same, one) {
-                            repl[p as usize] = Some(v);
-                            again = true;
-                            changed = true;
+                pending.retain(|&p| {
+                    if repl[p as usize].is_some() { return false; }
+                    let Op::Phi(incoming) = &self.insts[p as usize].op else {
+                        return false;
+                    };
+                    let mut one = None;
+                    let mut same = true;
+                    for &(v, _) in incoming {
+                        let v = resolve(&mut repl, v);
+                        if v == V::Inst(p) { continue; }
+                        match one {
+                            None => one = Some(v),
+                            Some(o) if o == v => {}
+                            Some(_) => same = false,
                         }
                     }
-                }
+                    if let (true, Some(v)) = (same, one) {
+                        repl[p as usize] = Some(v);
+                        again = true;
+                        changed = true;
+                        false
+                    } else { true }
+                });
             }
         }
         // The values every path to the block being walked has computed
@@ -1168,32 +1166,36 @@ impl Module {
                     Effect::Reads => fixed.is_some_and(|every| self.fixed_read(i, every)),
                     _ => false,
                 };
-                if unchanging && let Some(key) = self.key(i, integer_v3) {
-                    match known.entry(key) {
-                        Entry::Occupied(entry) => {
-                            repl[i as usize] = Some(*entry.get());
-                            changed = true;
-                            return false;
-                        }
-                        Entry::Vacant(entry) => {
-                            added.push(entry.key().clone());
-                            entry.insert(V::Inst(i));
+                // Construct the instruction key only once even when a
+                // fixed read is eligible for both scopes. Keep the original
+                // lookup/insertion order and representatives.
+                let local = passes & LOADS != 0
+                    && matches!(class, Effect::Reads | Effect::Lanes);
+                if (unchanging || local) && let Some(key) = self.key(i, integer_v3) {
+                    let mut key = Some(key);
+                    if unchanging {
+                        let global_key = if local { key.as_ref().expect("key").clone() } else { key.take().expect("key") };
+                        match known.entry(global_key) {
+                            Entry::Occupied(entry) => {
+                                repl[i as usize] = Some(*entry.get());
+                                changed = true;
+                                return false;
+                            }
+                            Entry::Vacant(entry) => {
+                                added.push(entry.key().clone());
+                                entry.insert(V::Inst(i));
+                            }
                         }
                     }
-                }
-                // Reads of memory, and wave operations (the same lanes run
-                // the whole block): the block's own earlier one.
-                if passes & LOADS != 0
-                    && matches!(class, Effect::Reads | Effect::Lanes)
-                    && let Some(key) = self.key(i, integer_v3)
-                {
-                    match read.entry(key) {
-                        Entry::Occupied(entry) => {
-                            repl[i as usize] = Some(*entry.get());
-                            changed = true;
-                            return false;
+                    if local {
+                        match read.entry(key.take().expect("local key")) {
+                            Entry::Occupied(entry) => {
+                                repl[i as usize] = Some(*entry.get());
+                                changed = true;
+                                return false;
+                            }
+                            Entry::Vacant(entry) => { entry.insert(V::Inst(i)); }
                         }
-                        Entry::Vacant(entry) => { entry.insert(V::Inst(i)); }
                     }
                 }
                 if class == Effect::Writes {
@@ -1699,6 +1701,30 @@ mod tests {
         }).collect();
         assert_eq!(stores, vec![a, a]);
         assert_eq!(m.instruction_count(), 4);
+    }
+
+    #[test]
+    fn nte2_merge_phi_chain_preserves_representative() {
+        let mut m = Module::default();
+        let entry=m.new_block();
+        let left=m.new_block();
+        let right=m.new_block();
+        let join=m.new_block();
+        let ty=m.int(32);
+        let ptr=m.global("out",ty,3);
+        let cond=m.bool(true);
+        m.terminate(entry,Term::CondBr(cond,left,right));
+        m.terminate(left,Term::Br(join));
+        m.terminate(right,Term::Br(join));
+        let v=m.i32(99);
+        let a=m.phi(join,ty);
+        m.set_phi(a,vec![(v,left),(v,right)]);
+        m.store(join,ptr,a);
+        m.terminate(join,Term::Ret);
+        m.optimise(ALL);
+        assert!(m.blocks[join].phis.is_empty());
+        let i=m.blocks[join].body[0] as usize;
+        assert!(matches!(m.insts[i].op,Op::Store(p,x) if p==ptr && x==v));
     }
 
     #[test]

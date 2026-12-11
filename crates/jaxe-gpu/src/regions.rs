@@ -429,6 +429,53 @@ pub(crate) fn clear_of_taken(lo: usize, hi: usize, at: usize, end: usize) -> Opt
     (from <= at && to >= end).then_some((from, to))
 }
 
+// A loose window must never mirror GPU-owned bytes. Keep 64 KiB
+// alignment when possible; a sized view may use a 16-byte-aligned start
+// when the page boundary would exclude an otherwise disjoint request.
+// Unsized root/page asks keep their original page alignment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LoosePlan { Mirrored(usize,usize), Owned, Conflict }
+fn loose_plan(map:&BTreeMap<usize,(usize,Owner)>,lo:usize,hi:usize,at:usize,end:usize,unsized:bool)->LoosePlan {
+    if lo>at || at>=end || end>hi { return LoosePlan::Conflict; }
+    if map.range(..=lo).next_back().is_some_and(|(_,v)|v.0>=hi) {
+        return LoosePlan::Owned;
+    }
+    let mut from=lo;
+    let mut to=hi;
+    for (s,e,_) in meeting(map,lo,hi) {
+        if s<end && e>at { return LoosePlan::Conflict; }
+        if e<=at { from=from.max(e); } else { to=to.min(s); }
+    }
+    let aligned=|n:usize,k:usize|n.checked_add(k-1).map(|v|v&!(k-1));
+    let from=aligned(from,0x10000).filter(|&v|v<=at)
+        .or_else(|| (!unsized).then(||aligned(from,16)).flatten().filter(|&v|v<=at));
+    match from {
+        Some(from) if from<=at && to>=end => LoosePlan::Mirrored(from,to),
+        _=>LoosePlan::Conflict,
+    }
+}
+pub(crate) fn plan_loose_window(lo:usize,hi:usize,at:usize,end:usize,unsized:bool)->LoosePlan {
+    loose_plan(&owned_map(),lo,hi,at,end,unsized)
+}
+
+#[cfg(test)]
+mod nte2_loose_window_tests {
+    use super::*;
+    #[test]
+    fn clips_disjoint_sized_views_and_refuses_mixed_ranges() {
+        let mut map=BTreeMap::new();
+        map.insert(0x110000,(0x118010,Owner::Taken));
+        assert_eq!(loose_plan(&map,0x100000,0x200000,0x119000,0x119100,false),
+            LoosePlan::Mirrored(0x118010,0x200000));
+        assert_eq!(loose_plan(&map,0x100000,0x200000,0x119000,0x119001,true),LoosePlan::Conflict);
+        assert_eq!(loose_plan(&map,0x100000,0x200000,0x117000,0x119000,false),LoosePlan::Conflict);
+        assert_eq!(loose_plan(&map,0x100000,0x200000,0x108000,0x109000,false),
+            LoosePlan::Mirrored(0x100000,0x110000));
+        map.clear(); map.insert(0x100000,(0x200000,Owner::Pool));
+        assert_eq!(loose_plan(&map,0x100000,0x200000,0x110000,0x120000,false),LoosePlan::Owned);
+    }
+}
+
 /// The starts of the taken buffers sharing a byte with `[at, at + len)`.
 pub(crate) fn taken_meeting(at: usize, len: usize) -> Vec<usize> {
     if !ANY_TAKEN.load(Relaxed) {

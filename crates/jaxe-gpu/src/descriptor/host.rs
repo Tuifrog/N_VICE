@@ -2081,6 +2081,7 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
 // Shared arithmetic for SRV and UAV range lookup. Reject overflow rather than
 // producing a wrapped interval for the ownership/coherency bookkeeping.
 fn checked_view_range(base: u64, first: u64, count: u64, element: u64) -> Option<(u64, u64)> {
+    if element == 0 || count == 0 { return None; }
     let address = base.checked_add(first.checked_mul(element)?)?;
     let bytes = count.checked_mul(element)?;
     address.checked_add(bytes)?;
@@ -2097,6 +2098,8 @@ mod opt_view_range_tests {
         assert_eq!(checked_view_range(0, u64::MAX, 1, 4), None);
         assert_eq!(checked_view_range(u64::MAX - 1, 0, 1, 4), None);
         assert_eq!(checked_view_range(0, 0, u64::MAX, 4), None);
+        assert_eq!(checked_view_range(0, 0, 0, 4), None);
+        assert_eq!(checked_view_range(0, 0, 1, 0), None);
     }
 }
 
@@ -2222,7 +2225,8 @@ fn raw_window(offset: u64, first: u64, count: u32, element: u32) -> Option<(u64,
         return None;
     }
     let shift = start % 16;
-    let dwords = if bytes == 0 { 0 } else { u32::try_from((shift + bytes) / 4).ok()? };
+    start.checked_add(bytes)?;
+    let dwords = if bytes == 0 { 0 } else { u32::try_from(shift.checked_add(bytes)? / 4).ok()? };
     Some(((start - shift) / 4, dwords, shift as u32))
 }
 
@@ -2569,7 +2573,10 @@ fn buffer_srv_on(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Option<ID3D12Resource>, u32)> {
     use buffer_null as w;
-    let offset = shadow.offset(address);
+    let Some(offset) = shadow.offset_in(address) else {
+        null_buffer(w::PAST_END);
+        return None;
+    };
     #[cfg(feature = "diagnostics")]
     let title_format = desc.Format;
     // A structured view, or the title's raw view, as a raw view from the
@@ -2732,7 +2739,10 @@ fn buffer_uav(
     } else {
         crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
     };
-    let offset = shadow.offset(address);
+    let Some(offset) = shadow.offset_in(address) else {
+        null_buffer(w::PAST_END);
+        return None;
+    };
     // A structured view, or the title's raw view, as a raw view from the
     // 16 bytes at or below its bytes (see `raw_window`).
     let untyped = match () {
@@ -2787,6 +2797,11 @@ fn buffer_uav(
             width,
             "unordered buffer view: the host would refuse it, left null"
         );
+        return None;
+    }
+    if !raw && stride == 0 && !typed_store(desc.Format.0 as u32) {
+        REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        null_buffer(w::REFUSED);
         return None;
     }
     let host = host()?;
@@ -3085,7 +3100,15 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
+            let size = constant_bytes(size);
+            if size == 0 { return None; }
             let shadow = crate::shadow::find(address, u64::from(size))?;
+            let offset = shadow.offset_in(address)?;
+            let width = shadow.host_shape().0;
+            if offset.checked_add(u64::from(size)).is_none_or(|end| end > width) {
+                once!("constant view: rounded range outside host resource, left null");
+                return None;
+            }
             let gpu = shadow.gpu(address);
             if gpu % 256 != 0 {
                 once!(
@@ -3096,7 +3119,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             }
             let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
                 BufferLocation: gpu,
-                SizeInBytes: constant_bytes(size),
+                SizeInBytes: size,
             };
             // SAFETY: a slot of our heap; the range lies in the host copy.
             unsafe { device.CreateConstantBufferView(Some(&desc), at) };

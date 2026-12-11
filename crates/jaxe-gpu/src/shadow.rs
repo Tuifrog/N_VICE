@@ -4580,14 +4580,16 @@ static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::ne
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
     let (mut start, mut len) = window_of(address, end, WINDOW);
-    // A window over a taken buffer (`crate::wcheap`) would show shaders title memory's stale bytes
-    // where the GPU keeps the real ones (garbage heap indices, page faults on RDNA 2): when the ask
-    // itself is clear of them, the window is cut to the space between them.
-    if crate::regions::touches_taken(start as usize, len as usize) {
-        if let Some((s, e)) = crate::regions::clear_of_taken(start as usize, (start + len) as usize, address as usize, end as usize) {
-            (start, len) = (s as u64, (e - s) as u64);
+    use crate::regions::LoosePlan;
+    let plan=crate::regions::plan_loose_window(start as usize,(start+len) as usize,address as usize,end as usize,unsized_ask);
+    let owned=match plan {
+        LoosePlan::Mirrored(s,e)=> {start=s as u64;len=(e-s) as u64;false},
+        LoosePlan::Owned=>true,
+        LoosePlan::Conflict=>{
+            crate::regions::window_over_taken(address as usize,(end-address) as usize,start as usize,len as usize,std::panic::Location::caller());
+            return None;
         }
-    }
+    };
     // A window that would begin in the first 64 KiB, for an ask above it
     // ([`NULL_PAGE`]): none either. One run refused every ask below
     // 0x10000 and still had the window at 0 (1.3 refreshes a frame, 5.6 MB,
@@ -4615,14 +4617,21 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         }
     };
     if let Some(shadow) = map.get(&(start, len)) {
-        note(shadow);
-        return Some(shadow.clone());
+        if shadow.owned == owned {
+            note(shadow);
+            return Some(shadow.clone());
+        }
+        // Do not return a cached copy from the opposite ownership class.
+        // Existing GPU users keep their references through retirement.
+        let stale=map.remove(&(start,len)).expect("window exists");
+        crate::descriptor::stage::changed(start,start+len);
+        crate::host::retire(stale);
     }
     // Memory the GPU owns: a window of its own in the card's memory, kept
     // for the run. Outside buffers there it shows bytes no buffer's copy
     // shares (said once: no such ask is expected, the title's pool holds
     // buffer and texture objects only).
-    if crate::regions::owned(start as usize, len as usize) {
+    if owned {
         crate::regions::refused(crate::regions::Refused::Window, address as usize, (end - address) as usize);
         let shadow = Arc::new(Shadow::owned_copy(start, len, true)?);
         note(&shadow);
@@ -4630,16 +4639,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         crate::descriptor::stage::changed(start, start + len);
         return Some(shadow);
     }
-    // Partly over a taken buffer (`crate::wcheap`): mirrored as any window,
-    // its bytes there title memory's (counted, and said).
-    if crate::regions::touches_taken(start as usize, len as usize) {
-        crate::regions::window_over_taken(
-            address as usize,
-            (end - address) as usize,
-            start as usize,
-            len as usize,
-            std::panic::Location::caller(),
-        );
+    // Recheck before allocation: a newly taken range is not a valid mirror.
+    if crate::regions::touches_owned(start as usize,len as usize) {
+        return None;
     }
     // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
     let mapped = window_mapped_for(len);

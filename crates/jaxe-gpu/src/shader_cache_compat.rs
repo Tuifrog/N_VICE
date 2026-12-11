@@ -5,6 +5,19 @@
 //! The .inc files are exact historical fingerprint inputs, not compiled code.
 use std::sync::OnceLock;
 const OPT: &str = include_str!("../../jaxe-shader/src/emit/bitcode/opt.rs");
+// Reviewed order-preserving Preview 41 Merge rewrite only. Keep the exact
+// Preview 40 fingerprint input; all other inputs retain their real identity.
+const P40_OPT: &str = include_str!("compat/preview40/optimizer.inc");
+const P41_MERGE: (usize,u64) = (72838, 0x329dd8875749775d);
+const P40_MERGE: (usize,u64) = (71547, 0x76016bf22f305a64);
+fn merge_equivalent() -> bool {
+    static SAME: OnceLock<bool> = OnceLock::new();
+    *SAME.get_or_init(|| {
+        let same = fingerprint(OPT)==P41_MERGE && fingerprint(P40_OPT)==P40_MERGE;
+        tracing::info!(reviewed_merge=same, "N_VICE_P40_MERGE_CACHE");
+        same
+    })
+}
 const EMIT: &str = include_str!("../../jaxe-shader/src/emit/mod.rs");
 const PREV_OPT: &str = include_str!("compat/preview22/optimizer.inc");
 const PREV_EMIT: &str = include_str!("compat/preview22/emit.inc");
@@ -25,14 +38,16 @@ fn fingerprint(s: &str) -> (usize, u64) {
 pub(crate) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        let exact = lower_identity().0 && FINGERPRINTS.iter().all(|(s, expected)| fingerprint(s) == *expected);
+        let exact = lower_identity().0 && merge_equivalent() && FINGERPRINTS.iter().all(|(s, expected)| fingerprint(s) == *expected);
         let on = exact && !std::env::var_os("N_VICE_LEGACY_DXIL_READ").is_some_and(|v| v == "0");
         tracing::info!(enabled = on, exact_sources = exact, "N_VICE_CACHE_COMPATIBILITY");
         on
     })
 }
 pub(crate) fn shader_source(source: &'static str, legacy: bool) -> &'static str {
-    if legacy && source == OPT { OLD_OPT } else if legacy && source == EMIT { PREV_EMIT } else { lower_source(source) }
+    if legacy && source == OPT { OLD_OPT } else if legacy && source == EMIT { PREV_EMIT }
+    else if source == OPT && merge_equivalent() { P40_OPT }
+    else { lower_source(source) }
 }
 pub(crate) fn previous_shader_source(source: &'static str) -> &'static str {
     if source == OPT { PREV_OPT } else if source == EMIT { PREV_EMIT } else { lower_source(source) }
@@ -127,7 +142,7 @@ fn lower_source(source: &'static str) -> &'static str {
 }
 
 const FINGERPRINTS: [(&str, (usize, u64)); 10] = [
-    (OPT, (71547, 0x76016bf22f305a64)),
+    (P40_OPT, (71547, 0x76016bf22f305a64)),
     (CACHE, (18777, 0xad56bb4d89191b2d)),
     (EMIT, (56697, 0x0a0a864927f1e803)),
     (PREV_OPT, (60224, 0x6aade71b5a520c87)),
@@ -161,7 +176,9 @@ mod tests {
         assert!(FINGERPRINTS.iter().all(|(s, expected)| fingerprint(s) == *expected));
         assert_ne!(fingerprint(OPT), fingerprint(OLD_OPT));
         assert_eq!(shader_source(OPT, true), OLD_OPT);
-        assert_eq!(shader_source(OPT, false), OPT);
+        assert!(merge_equivalent());
+        assert_eq!(shader_source(OPT, false), P40_OPT);
+        assert_ne!(OPT, P40_OPT);
         assert_eq!(previous_shader_source(OPT), PREV_OPT);
         assert_eq!(previous_shader_source(EMIT), PREV_EMIT);
         assert_eq!(preview23_shader_source(OPT), P23_OPT);
