@@ -10,7 +10,7 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 $Root = $PSScriptRoot
 $Bin = Join-Path $Root 'bin'
 $Exe = Join-Path $Bin 'N_VICE.exe'
-$OptLauncherVersion = '0.6.0-preview.28'
+$OptLauncherVersion = '0.6.0-preview.33'
 $OptVersionUiRevision = '3.0-premium'
 $Ini = Join-Path $Root 'jaxe.ini'
 
@@ -137,7 +137,7 @@ function Get-Hardware {
 
 $Defaults = [ordered]@{
     LauncherTheme = 'Ocean Drive'; GameDir = ''; Profile = 'Auto'; Console = 'Profile'; Resolution = 'Profile'; Upscaler = 'Profile'; UpscaleQuality = 'Profile'
-    FrameRate = 'Profile'; FrameGen = 'Off'; AntiLag = 'Off'; CrashFix = 'Auto'; Compile = 'Complete'; MemoryMode = 'Hybrid'; HybridCostHistory = 'On'; PsoBackgroundLimit = 'Adaptive'; PsoScheduling = 'Adaptive'; DriverPsoLimit = '2'; LegacyPsoCache = 'On'; PsoHotLimit = '256'; MeshCostHistory = 'On'; TextureCache = 'Intelligent'; RootReuse = 'On'; MetadataCache = 'On'; MeshLibrary = 'On'; NativeMemoryProfile = 'On'; VramBudget = 'Automatic'; GpuAllocator = 'Adaptive'; AliasPolicy = 'Buffers only'; EarlyBlobSkip = 'On'; StagingRetention = 'Adaptive'; StorageProfile = 'Original'; TextureReadAhead = 'Auto'; ModMenu = 'Off'; Window = 'Borderless'
+    FrameRate = 'Profile'; FrameGen = 'Off'; AntiLag = 'Off'; CrashFix = 'Auto'; Compile = 'Complete'; MemoryMode = 'Hybrid'; HybridCostHistory = 'On'; PsoBackgroundLimit = 'Adaptive'; PsoScheduling = 'Adaptive'; DriverPsoLimit = '2'; LegacyPsoCache = 'On'; PsoHotLimit = '256'; MeshCostHistory = 'On'; TextureCache = 'Intelligent'; RootReuse = 'On'; MetadataCache = 'On'; MeshLibrary = 'On'; NativeMemoryProfile = 'On'; VramBudget = 'Automatic'; GpuAllocator = 'Adaptive'; AliasPolicy = 'Buffers only'; EarlyBlobSkip = 'On'; StagingRetention = 'Adaptive'; StorageProfile = 'Original'; TextureReadAhead = 'Auto'; ModMenu = 'Off'; Window = 'Borderless'; CaptionStyle = 'Custom'
     Controls = 'Auto'; Overlay = 'Off'; Intro = 'Skip'; Ultrawide = 'Off'; Prompts = 'Auto'; FirstPerson = 'Off'; RayTracing = 'Profile'; CrashData = 'Off'; GpuTimings = 'Off'; PreciseFrameWait = 'Off'; Extra = ''; Shortcut = ''; CacheDir = ''; SmoothOnce = ''
     D_texture_detail = 'Profile'; D_texture_streaming_quality = 'Profile'; D_lod_scale = 'Profile'; D_grass_lod = 'Profile'; D_small_cull_threshold = 'Profile'; D_directional_shadow_quality = 'Profile'; D_reflection_quality = 'Profile'; D_global_illumination_quality = 'Profile'; D_volumetrics_quality = 'Profile'; D_particle_quality = 'Profile'; D_hair_gpu_memory_budget = 'Profile'; D_rt_directional_shadows = 'Profile'; D_rt_dynamic_shadows = 'Profile'; D_motion_blur = 'Profile'; D_upscaler_sharpening = 'Profile'
 }
@@ -292,6 +292,8 @@ function Get-Launch($hw, $s) {
     if ($fgPick -eq 'FSR 2x') { $e.JAXE_FRAME_GENERATION = '2x'; $e.JAXE_FRAME_GENERATOR = 'fsr'; $game['frame_generation'] = '2x'; $game['frame_generator'] = 'fsr' }
     elseif ($fgPick -match '^XeSS (\d)x$') { $e.JAXE_XESS_FG = $Matches[1] }
     $e.JAXE_DISPLAY_MODE = $s.Window.ToLower()
+    $e.N_VICE_NATIVE_CAPTION = if ($s.CaptionStyle -eq 'Original') { '0' } else { '1' }
+    $e.N_VICE_CUSTOM_CAPTION = if ($s.CaptionStyle -eq 'Custom') { '1' } else { '0' }
     $e.JAXE_CONTROLS = switch ($s.Controls) { 'Mouse and keyboard' { 'mnk' } 'Controller only' { 'pad' } default { 'auto' } }
     # Controller only: the native mouse and keyboard (aim, map, menus, key prompts) off as well.
     if ($s.Controls -eq 'Controller only') { $e.JAXE_MNK = 0 }
@@ -309,7 +311,7 @@ function Get-Launch($hw, $s) {
     # RX 6000 crashes under load (driving fast, crashes, fights: the game's mesh culling at full tilt): mesh programs
     # declare the counts they really write (indirect mesh draws with the maxima page-faulted the driver).
     if ($s.CrashFix -ne 'Off' -and ($hw.Gen -eq 'RDNA2' -or $s.CrashFix -eq 'On (all AMD cards)')) { $e.JAXE_MESH_COUNTS = 'exact' }
-    if ($s.CrashData -eq 'On') { $e.JAXE_D3D12_DRED = 1 }
+    $e.JAXE_D3D12_DRED = if ($s.CrashData -eq 'On') { '1' } else { '0' }
     $e.JAXE_CARD_TIMES = if ($s.GpuTimings -eq 'On') { '1' } else { '0' }
     $e.JAXE_OPT_PRECISE_FRAME_WAIT = if ($s.PreciseFrameWait -eq 'On') { '1' } else { '0' }
     if ($s.Overlay -eq 'On') { $e.JAXE_PERF_OVERLAY = 1 }
@@ -836,7 +838,8 @@ $help = @{
     RayTracing     = "The game's ray-traced lighting, reflections and shadows (Series X only).`nOn: the game's own. Off: runs the Series S profile, the game's own mode without ray tracing (fastest, a little less detail).`nProfile: On with High end (Series X), Off with Low end (Series S)."
     PreciseFrameWait = "Experimental: sleep before the event deadline and use a bounded 250 us active wait. Does not change the requested frame rate, render quality, or GPU fences. Off: original wait. Compare in a controlled workload."
     GpuTimings     = "On: GPU timestamp zones by queue and pipeline, plus N_VICE_GPU_EXECUTION summaries. Diagnostic only; queries and readbacks may affect performance. Off: normal operation; use for FPS comparison."
-    CrashData      = "On: request DRED breadcrumbs and page fault data before D3D12 device creation. Extra diagnostic overhead; data availability depends on the driver. Off: normal operation. Fence/device-loss guards remain active in both modes. Use Tools > Save Logs after an authorized diagnostic test."
+    CrashData      = "On: request DRED breadcrumbs and page fault data before D3D12 device creation. Logs include N_VICE_GPU_FAULT_BREADCRUMB/HISTORY and allocation hints when supplied by the driver. Extra diagnostic overhead. Off: normal operation with queue/fence snapshots on device loss. Use Tools > Save Logs after a diagnostic test."
+    CaptionStyle   = "Custom: N_VICE graphite/cyan non-client caption painting; native controls retained. Windowed mode only. Native theme: DWM color treatment. Original: original Windows caption. Restart the game to apply."
     FirstPerson    = "Start in first-person view (the camera at the character's eyes). F7 or the F10 menu switches it in the game."
     Prompts        = "Which button icons the game shows. Auto: PlayStation symbols with a DualSense/DualShock connected, key caps with Mouse and keyboard, else Xbox. Takes effect at the next start."
     Intro          = "Skip: straight into the game, past the startup videos. Play: shows them."
@@ -1061,6 +1064,7 @@ Add-Choice $pDe 'Sharpening' 'D_upscaler_sharpening' @('Profile', 'off', '0.2', 
 # ---- System ----
 $pSy = New-Page 'Sistema' 'Janela, controles, memória e políticas do núcleo.'
 Add-Choice $pSy 'Window' 'Window' @('Borderless', 'Fullscreen', 'Windowed')
+Add-Choice $pSy 'Title bar' 'CaptionStyle' @('Custom', 'Native theme', 'Original')
 Add-Choice $pSy 'Controls' 'Controls' @('Auto', 'Mouse and keyboard', 'Controller only')
 Add-Choice $pSy 'Button icons' 'Prompts' @('Auto', 'Keyboard', 'PlayStation', 'Xbox')
 Add-Choice $pSy 'First-person view' 'FirstPerson' @('Off', 'On')

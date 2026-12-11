@@ -25,25 +25,107 @@ fn fingerprint(s: &str) -> (usize, u64) {
 pub(crate) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        let exact = FINGERPRINTS.iter().all(|(s, expected)| fingerprint(s) == *expected);
+        let exact = lower_identity().0 && FINGERPRINTS.iter().all(|(s, expected)| fingerprint(s) == *expected);
         let on = exact && !std::env::var_os("N_VICE_LEGACY_DXIL_READ").is_some_and(|v| v == "0");
         tracing::info!(enabled = on, exact_sources = exact, "N_VICE_CACHE_COMPATIBILITY");
         on
     })
 }
 pub(crate) fn shader_source(source: &'static str, legacy: bool) -> &'static str {
-    if legacy && source == OPT { OLD_OPT } else if legacy && source == EMIT { PREV_EMIT } else { source }
+    if legacy && source == OPT { OLD_OPT } else if legacy && source == EMIT { PREV_EMIT } else { lower_source(source) }
 }
 pub(crate) fn previous_shader_source(source: &'static str) -> &'static str {
-    if source == OPT { PREV_OPT } else if source == EMIT { PREV_EMIT } else { source }
+    if source == OPT { PREV_OPT } else if source == EMIT { PREV_EMIT } else { lower_source(source) }
 }
 pub(crate) fn preview23_shader_source(source: &'static str) -> &'static str {
-    if source == OPT { P23_OPT } else if source == EMIT { P23_EMIT } else { source }
+    if source == OPT { P23_OPT } else if source == EMIT { P23_EMIT } else { lower_source(source) }
 }
 pub(crate) fn preview23_cache_source() -> &'static str { P23_CACHE }
 pub(crate) fn previous_cache_source() -> &'static str { PREV_CACHE }
 pub(crate) fn cache_source(legacy: bool) -> &'static str { if legacy { OLD_CACHE } else { CACHE } }
 pub(crate) fn metadata_source(legacy: bool) -> &'static str { if legacy { OLD_META } else { META } }
+
+// Preview 29 mechanically decomposes lower.rs in its original module scope.
+// The reviewed wrapper and exact reconstructed original retain the old key.
+// The manifest must include every fragment when adding more source files.
+const LOWER: &str = include_str!("../../jaxe-shader/src/emit/lower.rs");
+const LOWER_PARTS: &[(&str, bool, &str)] = &[
+    ("analysis", false, include_str!("../../jaxe-shader/src/emit/lower/analysis.rs")),
+    ("host_policy", false, include_str!("../../jaxe-shader/src/emit/lower/host_policy.rs")),
+    ("signatures", false, include_str!("../../jaxe-shader/src/emit/lower/signatures.rs")),
+    ("setup", true, include_str!("../../jaxe-shader/src/emit/lower/setup.rs")),
+    ("inputs", true, include_str!("../../jaxe-shader/src/emit/lower/inputs.rs")),
+    ("memory", true, include_str!("../../jaxe-shader/src/emit/lower/memory.rs")),
+    ("operands", true, include_str!("../../jaxe-shader/src/emit/lower/operands.rs")),
+    ("lane_control", true, include_str!("../../jaxe-shader/src/emit/lower/lane_control.rs")),
+    ("writes", true, include_str!("../../jaxe-shader/src/emit/lower/writes.rs")),
+    ("lds", true, include_str!("../../jaxe-shader/src/emit/lower/lds.rs")),
+    ("dispatch", true, include_str!("../../jaxe-shader/src/emit/lower/dispatch.rs")),
+    ("scalar", true, include_str!("../../jaxe-shader/src/emit/lower/scalar.rs")),
+    ("resources", true, include_str!("../../jaxe-shader/src/emit/lower/resources.rs")),
+    ("vector", true, include_str!("../../jaxe-shader/src/emit/lower/vector.rs")),
+    ("numeric_formats", true, include_str!("../../jaxe-shader/src/emit/lower/numeric_formats.rs")),
+    ("integer_compare", true, include_str!("../../jaxe-shader/src/emit/lower/integer_compare.rs")),
+    ("interpolation", true, include_str!("../../jaxe-shader/src/emit/lower/interpolation.rs")),
+    ("images", true, include_str!("../../jaxe-shader/src/emit/lower/images.rs")),
+    ("buffers", true, include_str!("../../jaxe-shader/src/emit/lower/buffers.rs")),
+    ("exports", true, include_str!("../../jaxe-shader/src/emit/lower/exports.rs")),
+    ("control_flow", true, include_str!("../../jaxe-shader/src/emit/lower/control_flow.rs")),
+    ("tail", false, include_str!("../../jaxe-shader/src/emit/lower/tail.rs")),
+];
+const LOWER_MARKER: &str = "// NTE 2.0: complete items included in the original module scope.\n";
+const IMPL_OPEN: &str = "impl<'a> Lower<'a> {\n";
+const IMPL_CLOSE: &str = "}\n";
+const REVIEWED_LOWER_WRAPPER: (usize, u64) = (24427, 0x12289bc455e87819);
+const REVIEWED_LOWER_ORIGINAL: (usize, u64) = (667034, 0x92489aab37eb4abc);
+
+fn lower_manifest_matches() -> bool {
+    let Some((_, includes)) = LOWER.split_once(LOWER_MARKER) else { return false };
+    let mut lines = includes.lines();
+    LOWER_PARTS.iter().all(|(name, _, _)| {
+        let expected = format!("include!(\"lower/{name}.rs\");");
+        lines.next() == Some(expected.as_str())
+    }) && lines.next().is_none()
+}
+
+fn reconstruct_lower() -> Option<String> {
+    if fingerprint(LOWER) != REVIEWED_LOWER_WRAPPER || !lower_manifest_matches() {
+        return None;
+    }
+    let (header, _) = LOWER.split_once(LOWER_MARKER)?;
+    let mut original = String::with_capacity(REVIEWED_LOWER_ORIGINAL.0);
+    original.push_str(header);
+    for &(name, inside_impl, source) in LOWER_PARTS {
+        if name == "setup" { original.push_str(IMPL_OPEN); }
+        if name == "tail" { original.push_str(IMPL_CLOSE); }
+        let body = if inside_impl {
+            source.strip_prefix(IMPL_OPEN)?.strip_suffix(IMPL_CLOSE)?
+        } else { source };
+        original.push_str(body);
+    }
+    (fingerprint(&original) == REVIEWED_LOWER_ORIGINAL).then_some(original)
+}
+
+fn lower_identity() -> &'static (bool, String) {
+    static KEY: OnceLock<(bool, String)> = OnceLock::new();
+    KEY.get_or_init(|| {
+        if let Some(original) = reconstruct_lower() {
+            return (true, original);
+        }
+        let mut changed = format!("N_VICE_NTE2_LOWER_CHANGED:{}:", LOWER.len());
+        changed.push_str(LOWER);
+        for &(name, _, source) in LOWER_PARTS {
+            changed.push_str(&format!("{}:{}:", name, source.len()));
+            changed.push_str(source);
+        }
+        (false, changed)
+    })
+}
+
+fn lower_source(source: &'static str) -> &'static str {
+    if source == LOWER { lower_identity().1.as_str() } else { source }
+}
+
 const FINGERPRINTS: [(&str, (usize, u64)); 10] = [
     (OPT, (71547, 0x76016bf22f305a64)),
     (CACHE, (18777, 0xad56bb4d89191b2d)),
@@ -59,6 +141,19 @@ const FINGERPRINTS: [(&str, (usize, u64)); 10] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nte2_lower_reassembles_reviewed_source() {
+        assert!(lower_manifest_matches());
+        let original = reconstruct_lower().expect("mechanical source split must be exact");
+        assert_eq!(fingerprint(&original), REVIEWED_LOWER_ORIGINAL);
+        assert!(lower_identity().0);
+        assert_eq!(shader_source(LOWER, false), original.as_str());
+        assert_eq!(shader_source(LOWER, true), original.as_str());
+        assert_eq!(previous_shader_source(LOWER), original.as_str());
+        assert_eq!(preview23_shader_source(LOWER), original.as_str());
+        assert_eq!(lower_source("unrelated"), "unrelated");
+    }
+
     #[test]
     fn compatibility_is_bound_to_reviewed_sources() {
         assert!(FINGERPRINTS.iter().all(|(s, expected)| fingerprint(s) == *expected));

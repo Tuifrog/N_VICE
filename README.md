@@ -1,6 +1,6 @@
 # N_VICE
 
-Development preview 0.6.0-preview.28. Unofficial fork of JAXE. Licensed under GPL-3.0-or-later; see LICENSE, README.upstream.md and third-party notices. Use synthetic or authorized workloads. Historical development reports remain in prior source archives.
+Development preview 0.6.0-preview.33. Unofficial fork of JAXE. Licensed under GPL-3.0-or-later; see LICENSE, README.upstream.md and third-party notices. Use synthetic or authorized workloads. Historical development reports remain in prior source archives.
 
 ## Build (Windows x64 / MSVC)
 
@@ -11,7 +11,7 @@ powershell -ExecutionPolicy Bypass -File .\release\Build-N_VICE.ps1
 .\release\bin\N_VICE.exe opt-version
 ```
 
-Expected identity: `JAXE_OPT_VERSION=0.6.0-preview.28`. Launch `release/N_VICE Launcher.cmd`. The bundled runtime DLLs and shader snapshots originate from the user-supplied binary JAXE v2026.12.06.13 archive. The executable is built locally; the build helper copies newly built replacement shaders. Original artwork is retained in assets/TG.webp and release/N_VICE.ico. Third-party licenses apply; verify redistribution rights before publishing. No original executable, saves or optional mod menu are bundled.
+Expected identity: `JAXE_OPT_VERSION=0.6.0-preview.33`. Launch `release/N_VICE Launcher.cmd`. The bundled runtime DLLs and shader snapshots originate from the user-supplied binary JAXE v2026.12.06.13 archive. The executable is built locally; the build helper copies newly built replacement shaders. Original artwork is retained in assets/TG.webp and release/N_VICE.ico. Third-party licenses apply; verify redistribution rights before publishing. No original executable, saves or optional mod menu are bundled.
 
 ## Preview 15 — consolidated launcher and memory policy
 
@@ -70,3 +70,56 @@ Keep the common single distinct endpoint of a watched buffer span inline instead
 ## Preview 28 — native caption and flat copy plan
 
 The game's own Win32 window uses native Windows 11 DWM graphite caption, light text and cyan perimeter border, with the N_VICE name followed by the existing title and real once-per-second metrics. Native buttons, DPI, dragging, resize and Alt+Enter handling are retained. Unsupported DWM attributes are nonfatal; `N_VICE_NATIVE_CAPTION=0` restores the original caption and disables the theme on next launch. This is a native color treatment, not a pixel-exact custom title-bar mockup. No new renderer or dependencies beyond the existing Windows bindings. Copy planning uses one contiguous retained-index vector and run-cut offsets, reusing bounded CPU vector capacity per thread. Original indices, discard decisions, run boundaries, submission order and fences are preserved. Existing differential tests compare runs against the tree reference; a new test exercises reuse, empty and conflicting batches. No shader/cache changes. Preview 27 changes are retained pending matched A/B testing. Windows compilation and actual display/performance validation required; no FPS increase claimed.
+
+## Preview 29 — NTE 2.0 foundation (experimental branch)
+
+The 14,860-line DXIL lowerer is decomposed into 22 coherent source fragments, included in the original module scope. Method bodies, order, visibility and control flow are unchanged. The original 667,034 bytes reconstruct exactly (SHA-256 782f4cd485ecee05af6fde9fd77c4a9a0451fbe076ab94139685c70b8e566403). No new GPU execution optimization is enabled. The typed semantic IR and early optimizer remain subsequent milestones.
+
+The cache source mapping retains the previous lowerer input only if the reviewed wrapper and reconstructed original pass the length/FNV checks. Otherwise known fragments contribute to a new fingerprint and legacy compatibility is disabled. Keep the manifest synchronized when adding new includes; the new test checks it. No cache deletion, graphics settings or window changes. Main remains Preview 28 until validation.
+
+Required Windows validation:
+
+```powershell
+cargo test --locked --release --target x86_64-pc-windows-msvc -p jaxe-shader --lib
+cargo test --locked --release --target x86_64-pc-windows-msvc -p jaxe-gpu --lib shader_cache_compat::tests
+cargo test --locked --release --target x86_64-pc-windows-msvc -p jaxe-gpu --lib opt_gpu_stability_tests
+powershell -ExecutionPolicy Bypass -File .\release\Build-N_VICE.ps1
+```
+
+Then compare cold translation outputs on synthetic or authorized inputs, warm cache behavior and visual correctness/performance. Windows compilation and GPU performance remain unverified; no FPS increase claimed.
+
+## Preview 30–31 — typed shadow IR and exact early constant propagation
+
+This paired milestone adds an independently runnable **experimental** typed SSA shadow graph in `crates/jaxe-shader/examples/nte2/`, populated from the existing `ir::Program`. Every original SSA definition retains its register, type and origin. Ordinary scalar words and SCC are distinguished from vector and special-register words. Unclassified instructions retain opaque definitions; the original CFG and instructions stay in the legacy Program. The first whitelist covers MOV, NOT, AND, OR, XOR and logical shifts, with explicit SCC output and masked shift counts. No assumption about vector lanes, masks, memory, phi values or floating point is made.
+
+The worklist constant propagation pass creates an optimized graph, folds proven constants, and never changes the original graph. Unknowns, phi nodes and opaque expressions are not folded. It is not an emitted-DXIL optimizer yet. These files are outside the production translator/cache fingerprint inputs and are not invoked by the game. Preview 29's mechanical split remains subject to Windows validation; main remains Preview 28. The launcher and core identity are synchronized to Preview 31.
+
+Local validation (Windows):
+```powershell
+cargo test --locked --release --target x86_64-pc-windows-msvc -p jaxe-shader --example nte2-audit
+cargo test --locked --release --target x86_64-pc-windows-msvc -p jaxe-shader --lib
+cargo test --locked --release --target x86_64-pc-windows-msvc -p jaxe-gpu --lib shader_cache_compat::tests
+powershell -ExecutionPolicy Bypass -File .\release\Build-N_VICE.ps1
+```
+To inspect an authorized raw GFX10 binary (not a DXBC container), supply its actual wave size and VGPR count:
+```powershell
+cargo run --locked --release -p jaxe-shader --example nte2-audit -- shader.bin 32 32
+```
+The example reports classified values and constant folds without changing any cache or game data. The randomized Rust tests cover 20,480 bitwise/shift cases plus SCC, unknown/opaque/phi behavior, idempotence and decoder smoke tests. Rust compilation, test execution and GPU performance remain unverified. No FPS gain is claimed.
+
+## Preview 32–33 — GPU failure diagnostics and custom caption
+
+The existing DRED mechanism is extended to report bounded runtime breadcrumb history, incomplete lists, and live/recently freed allocation names even on the early fence-loss path where HostList references are unavailable. Every device removal now attempts a lock-free snapshot of graphics, compute, copy and tile fence values; the recent trail is read with try_lock. DRED remains optional (System > Crash data > On); explicit Off sends JAXE_D3D12_DRED=0. Do not change TDR, shader behavior, synchronization, or ownership policy to hide the crash. The next incomplete breadcrumb is an investigation lead, not proof of the offending operation.
+
+The game window receives a message to install an owner-thread comctl32 subclass. It draws a graphite title field, cyan wordmark/FPS and thin underline in the measured non-client title rectangle, excluding client and native button geometry. Native controls and window styles are preserved. No timer, additional GPU work, or swap-chain resize logic. If installation/painting fails, it falls back to the DWM theme. System > Title bar: Custom / Native theme / Original. Select Windowed and restart. Custom controls/logo artwork and Windows visual validation are not yet complete. N_VICE_CUSTOM_CAPTION installed=true painted=true records a successful initial GDI draw, not proof of what the compositor displays.
+
+Host wave capabilities and the existing AMD policy are logged without changing selected wave size or shader/cache keys. This is a diagnostic and window milestone, not a completed replacement DXIL backend or RDNA code generator. The Preview 31 experimental SSA/optimizer stays isolated, and the main branch remains Preview 28.
+
+Windows local validation:
+```powershell
+cargo test --locked --release --target x86_64-pc-windows-msvc -p jaxe-gpu --lib opt_caption::tests
+cargo test --locked --release --target x86_64-pc-windows-msvc -p jaxe-gpu --lib shader_cache_compat::tests
+cargo test --locked --release --target x86_64-pc-windows-msvc -p jaxe-shader --example nte2-audit
+powershell -ExecutionPolicy Bypass -File .\release\Build-N_VICE.ps1
+```
+For fault reproduction: enable Crash data, keep GPU timings off and the same graphical settings, repeat the mission, save logs. Do not delete caches or change TDR. Confirm caption painting, Alt+Enter, minimize/maximize and window resizing. Compilation, mission crash root cause, GPU and UI validation remain unverified.
