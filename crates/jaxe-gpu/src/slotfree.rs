@@ -96,17 +96,38 @@ const COUNTS: usize = 6;
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static MOST: AtomicU64 = AtomicU64::new(0);
 static PRESSURE_SAID: AtomicU64 = AtomicU64::new(0);
-/// Diagnostics: the slots in [`QUEUE`], by their record's address, for
-/// [`nulled`].
-#[cfg(feature = "diagnostics")]
-static WAITING: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
-
-/// Diagnostics: whether the slot at `slot` (its record's address) waits
-/// here for its push.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn waits(slot: u64) -> bool {
-    WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&slot))
+// The host descriptor, shift table, stride table and resource reference
+// remain immutable with respect to free until the retirement fence. This
+// is a production invariant, not a diagnostics-only observation.
+struct Holds {
+    slots: Mutex<Option<std::collections::HashSet<u64>>>,
+    count: AtomicUsize,
 }
+impl Holds {
+    const fn new() -> Self {
+        Self { slots: Mutex::new(None), count: AtomicUsize::new(0) }
+    }
+    fn insert(&self, slot:u64)->bool {
+        let mut slots=self.slots.lock().unwrap_or_else(|e|e.into_inner());
+        if !slots.get_or_insert_with(Default::default).insert(slot) { return false; }
+        self.count.fetch_add(1,std::sync::atomic::Ordering::Release);
+        true
+    }
+    fn contains(&self,slot:u64)->bool {
+        if self.count.load(std::sync::atomic::Ordering::Acquire)==0 { return false; }
+        self.slots.lock().unwrap_or_else(|e|e.into_inner()).as_ref().is_some_and(|s|s.contains(&slot))
+    }
+    fn remove(&self,slot:u64)->bool {
+        let mut slots=self.slots.lock().unwrap_or_else(|e|e.into_inner());
+        if !slots.as_mut().is_some_and(|s|s.remove(&slot)) {return false;}
+        self.count.fetch_sub(1,std::sync::atomic::Ordering::Release);
+        true
+    }
+}
+static WAITING: Holds=Holds::new();
+
+pub(crate) fn waits(slot:u64)->bool { WAITING.contains(slot) }
+pub(crate) fn active()->bool { PUSH.load(std::sync::atomic::Ordering::Acquire)!=0 }
 
 /// The detour is placed: `push` is `desc_view_pool_free` as it was.
 pub fn placed(push: usize) {
@@ -118,6 +139,9 @@ pub fn placed(push: usize) {
 /// slot goes back to the title's pool when no list in flight can name it
 /// (module comment). The slots that can go back now do.
 pub fn defer(slot: u64) {
+    // Publish the hold BEFORE the tag is cleared; a concurrent heap sweep
+    // must never interpret a freed-but-still-referenced slot as empty.
+    if !WAITING.insert(slot) { return; }
     // A write of the record, counted as the layer's writes are
     // (`crate::descriptor::writing`).
     {
@@ -128,9 +152,7 @@ pub fn defer(slot: u64) {
         unsafe { (slot as *mut u32).write_unaligned(0) };
     }
     FRAME[DEFERRED].fetch_add(1, Relaxed);
-    #[cfg(feature = "diagnostics")]
-    WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
-    {
+     {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let frame = crate::frame::current();
         q.push_back(Waiting { slot, frame, stamp: 0 });
@@ -171,10 +193,9 @@ pub(crate) fn send() {
     // pool's list, on any thread.
     let push: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(push) };
     for slot in ready {
-        #[cfg(feature = "diagnostics")]
-        if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            w.remove(&slot);
-        }
+        // Only collect_ready can grant permission to end this hold.
+        // Both descriptor cleanup and the original pool push follow it.
+        assert!(WAITING.remove(slot), "descriptor retirement without a hold");
         // Before the push: once the pool has the slot, a view written there
         // on another thread is made at once and must find no hold.
         crate::texevents::slot_returning(slot);
@@ -204,6 +225,23 @@ fn collect_ready(q: &mut VecDeque<Waiting>, frame: u64, started: u64, finished: 
 #[cfg(test)]
 mod opt_slot_sync_tests {
     use super::*;
+    #[test]
+    fn nte2_descriptor_hold_is_independent_of_queue_extraction() {
+        let holds=Holds::new();
+        assert!(holds.insert(42));
+        assert!(!holds.insert(42));
+        let mut q=VecDeque::from([Waiting {slot:42,frame:5,stamp:0}]);
+        assert!(collect_ready(&mut q,7,10,10).is_empty());
+        assert!(holds.contains(42));
+        assert!(collect_ready(&mut q,8,11,10).is_empty());
+        assert!(holds.contains(42));
+        assert_eq!(collect_ready(&mut q,9,12,11),vec![42]);
+        assert!(holds.contains(42));
+        assert!(holds.remove(42));
+        assert!(!holds.contains(42));
+        assert!(!holds.remove(42));
+    }
+
     #[test]
     fn pressure_cannot_override_frame_or_fence() {
         let mut q: VecDeque<_> = (0..=LIMIT as u64)
@@ -237,7 +275,7 @@ mod opt_slot_sync_tests {
 pub(crate) fn nulled(handle: u64, buffer: bool, what: impl FnOnce() -> String, how: impl FnOnce() -> String) -> Option<String> {
     #[cfg(feature = "diagnostics")]
     if PUSH.load(std::sync::atomic::Ordering::Acquire) != 0
-        && WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&handle))
+        && waits(handle)
     {
         FRAME[NULLED_WAITING + usize::from(buffer)].fetch_add(1, Relaxed);
         if !buffer {

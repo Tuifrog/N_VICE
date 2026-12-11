@@ -235,6 +235,9 @@ pub fn view_slot_freeing(handle: u64) {
 /// holding a buffer view reads (`crate::draw`'s pass over the buffer views
 /// shaders pick by index) is told the slot changed.
 pub fn view_slot_freed(handle: u64) {
+    // The detoured free is deferred. Do not enqueue an early buffer
+    // remirror; view_slot_returning performs the notification instead.
+    if crate::slotfree::active() { return; }
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
     {
@@ -257,9 +260,11 @@ pub fn view_slot_freed(handle: u64) {
 pub(crate) fn view_slot_returning(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
-        && host.keeps(index)
     {
-        mirror_now(handle);
+        if host.keeps(index) || host.is_made(index) || host.is_buffer_slot(index) {
+            host.buffer_slot_freed(index);
+            mirror_now(handle);
+        }
     }
 }
 

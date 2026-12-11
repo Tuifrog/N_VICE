@@ -1110,6 +1110,7 @@ impl HostHeap {
     pub(crate) fn unmake_shown(&self, index: u32, handle: u64, texture: &ID3D12Resource) -> bool {
         use windows::core::Interface;
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        if crate::slotfree::waits(handle) { return false; }
         let shows = self.kept.get(index as usize).is_some_and(|k| {
             k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|kept| kept.as_raw() == texture.as_raw())
         });
@@ -1133,6 +1134,14 @@ impl HostHeap {
     /// Whether title slot `index` holds a host resource for what it shows.
     pub(crate) fn keeps(&self, index: u32) -> bool {
         self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+    }
+
+    pub(crate) fn is_made(&self,index:u32)->bool {
+        self.made.lock().unwrap_or_else(|e|e.into_inner()).get(index as usize).is_some_and(|&key|key!=0)
+    }
+
+    pub(crate) fn is_buffer_slot(&self,index:u32)->bool {
+        self.buffers.lock().unwrap_or_else(|e|e.into_inner()).contains(&index)
     }
 
     /// Runs `f`, a write of a slot's record, under the lock every making
@@ -1593,6 +1602,12 @@ impl HostHeap {
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        // Includes all buffer/CBV/object slots, not just registry textures.
+        // The record may have been cleared, but its GPU descriptor is still
+        // owned by recorded or in-flight work. Do not change any side table.
+        if crate::slotfree::waits(handle) {
+            return None;
+        }
         // A slot the title freed while it showed a texture of
         // `crate::texevents`' registry keeps showing it until the title's
         // pool has it back, for the lists that may pick it by an index from
@@ -1606,7 +1621,7 @@ impl HostHeap {
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
-            if made[index as usize] != 0 {
+            if made[index as usize] != 0 || self.is_buffer_slot(index) || self.keeps(index) {
                 #[cfg(feature = "diagnostics")]
                 {
                     let buffer = self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index);
@@ -1680,9 +1695,25 @@ impl HostHeap {
                         });
                     }
                 }
-                made[index as usize] = 0;
-                self.make_null(index);
-                self.note_buffer(index, None);
+                let old=std::mem::take(&mut made[index as usize]);
+                let was_buffer=self.is_buffer_slot(index);
+                // Invalidate the stride before changing descriptor kind.
+                self.note_buffer(index,None);
+                if self.sampler {
+                    self.make_null(index);
+                } else {
+                    // The record may have ended by the time its fence
+                    // lands. Preserve buffer kind even when its view is gone.
+                    match view_at(old as u32,(old>>32) as u32) {
+                        Some(view) if old!=0 && old!=REMADE_AWAY => null_for(&view,self.cpu(index)),
+                        _ if was_buffer => null_buffer_view(self.cpu(index)),
+                        _ => null_view(self.cpu(index)),
+                    }
+                    self.set_shift(index,0);
+                    #[cfg(feature="diagnostics")]
+                    self.set_null_why(index,0);
+                    self.keep(index,None);
+                }
                 crate::texevents::not_shown(handle);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
@@ -1739,7 +1770,11 @@ impl HostHeap {
                     crate::texevents::not_shown(handle);
                 }
             }
-            self.note_buffer(index, Some(&view));
+            let buffer_stride=view_stride(&view);
+            // Clear a previous buffer stride before replacing its descriptor
+            // with another kind. A new buffer stride is published only after
+            // the descriptor, shift and resource keep have been established.
+            if buffer_stride.is_none() { self.note_buffer(index,Some(&view)); }
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture gets its copy (`super::make_waiting`), or
@@ -1843,6 +1878,7 @@ impl HostHeap {
             #[cfg(feature = "diagnostics")]
             self.set_null_why(index, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
             self.keep(index, kept.flatten());
+            if buffer_stride.is_some() { self.note_buffer(index,Some(&view)); }
         }
         Some(view)
     }
