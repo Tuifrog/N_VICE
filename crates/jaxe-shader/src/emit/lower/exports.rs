@@ -178,26 +178,9 @@ impl<'a> Lower<'a> {
         // A mesh lane writes its own vertex or primitive, where it exports.
         let at = if mesh {
             let flat = self.mesh_thread();
-            let limit = if let Some(m) = self.s.mesh {
-                if primitive {
-                    m.max_primitives
-                } else {
-                    m.max_vertices
-                }
-            } else {
-                0
-            };
-            let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
-            let mesh_guard = if limit > 0 && threads > limit {
-                let lim = self.s.m.i32(limit);
-                let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, lim);
-                match guard {
-                    Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
-                    None => Some(in_bounds),
-                }
-            } else {
-                guard
-            };
+            let m=self.s.mesh.ok_or("mesh export without mesh declaration")?;
+            let limit=if primitive {m.max_primitives} else {m.max_vertices};
+            let mesh_guard=self.mesh_export_guard(flat,limit,guard);
             self.begin_guarded(mesh_guard)
         } else {
             None
@@ -258,27 +241,27 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// One static bounds policy for vertex, primitive and index exports.
+    /// The flat index addresses the entire XYZ thread group, not just X.
+    /// Dynamic exact output counts are a separate invariant.
+    fn mesh_export_guard(&mut self,flat:V,limit:u32,guard:Option<V>)->Option<V> {
+        if !mesh_guard_needed(self.s.threads,limit) {return guard;}
+        let lim=self.s.m.i32(limit);
+        let inside=self.s.m.cmp(self.cur,pred::IULT,flat,lim);
+        Some(match guard {
+            Some(g)=>self.s.m.bin(self.cur,Bin::And,g,inside),
+            None=>inside,
+        })
+    }
+
     /// Mesh: `exp prim` as the lane's primitive. Bit 31 culls it (all
     /// indices 0: no area).
     fn emit_indices(&mut self, e: &Export, guard: Option<V>) -> Result<(), Why> {
         let v = e.values[0].ok_or("a primitive export without its indices")?;
         let x = self.i32_of(v)?;
         let flat = self.mesh_thread();
-        let guard = if let Some(mesh) = self.s.mesh {
-            let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
-            if threads > mesh.max_primitives {
-                let p = self.s.m.i32(mesh.max_primitives);
-                let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, p);
-                match guard {
-                    Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
-                    None => Some(in_bounds),
-                }
-            } else {
-                guard
-            }
-        } else {
-            guard
-        };
+        let mesh=self.s.mesh.ok_or("primitive export without mesh declaration")?;
+        let guard=self.mesh_export_guard(flat,mesh.max_primitives,guard);
         let at = self.begin_guarded(guard);
         let c = self.cur;
         let z = self.s.m.i32(0);
@@ -286,10 +269,7 @@ impl<'a> Lower<'a> {
         // A primitive that names a vertex past the declared count, or one
         // no lane writes (lane n writes vertex n alone), is culled too: the
         // host would read a vertex nothing set, at any position.
-        let written = self.s.mesh.map(|m| {
-            m.max_vertices
-                .min(self.s.threads.map_or(u32::MAX, |t| t[0]))
-        });
+        let written = Some(mesh.max_vertices.min(mesh_group_threads(self.s.threads).unwrap_or(u32::MAX)));
         let mut indices = [z; 3];
         for (k, slot) in indices.iter_mut().enumerate() {
             let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(super::corner_index_mask()));
@@ -338,4 +318,31 @@ impl<'a> Lower<'a> {
         }
     }
 
+}
+
+
+fn mesh_group_threads(threads:Option<[u32;3]>)->Option<u32> {
+    let [x,y,z]=threads?;
+    if x==0 || y==0 || z==0 {return None;}
+    x.checked_mul(y)?.checked_mul(z)
+}
+fn mesh_guard_needed(threads:Option<[u32;3]>,limit:u32)->bool {
+    limit==0 || mesh_group_threads(threads).is_none_or(|n|n>limit)
+}
+
+#[cfg(test)]
+mod nte2_mesh_bounds_tests {
+    use super::*;
+    #[test]
+    fn flat_group_and_export_guard_bounds() {
+        assert_eq!(mesh_group_threads(Some([8,8,2])),Some(128));
+        assert_eq!(mesh_group_threads(Some([32,1,1])),Some(32));
+        assert_eq!(mesh_group_threads(Some([32,0,1])),None);
+        assert_eq!(mesh_group_threads(Some([u32::MAX,2,1])),None);
+        assert!(!mesh_guard_needed(Some([8,8,2]),128));
+        assert!(mesh_guard_needed(Some([8,8,2]),127));
+        assert!(mesh_guard_needed(Some([32,1,1]),0));
+        assert!(mesh_guard_needed(None,256));
+        assert!(mesh_guard_needed(Some([0,1,1]),256));
+    }
 }

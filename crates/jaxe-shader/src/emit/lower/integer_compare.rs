@@ -2,47 +2,21 @@ impl<'a> Lower<'a> {
     fn integer(&mut self, inst: &Inst, name: &'static str) -> Result<V, Why> {
         let c = self.cur;
         let s = |l: &mut Self, k| l.src(inst, k);
+        if let Some((op,reverse))=vector32_recipe(name) {
+            // Resolve in original operand order, including SDWA/DPP handling.
+            // Reverse only the already-resolved words for REV opcodes.
+            let a=s(self,0)?;
+            let b=if op.unary() {None} else {Some(s(self,1)?)};
+            let (a,b)=if reverse {(b.expect("reverse binary"),Some(a))} else {(a,b)};
+            let (r,_)=op.emit(&mut Scalar32Dxil {module:&mut self.s.m,block:c},a,b,false);
+            return Ok(r);
+        }
         let k = |l: &mut Self, x: u32| l.s.m.i32(x);
         let m31 = |l: &mut Self, x: V| {
             let k31 = l.s.m.i32(31);
             l.s.m.bin(c, Bin::And, x, k31)
         };
         Ok(match name {
-            "v_and_b32" | "v_or_b32" | "v_xor_b32" | "v_add_nc_u32" | "v_sub_nc_u32"
-            | "v_subrev_nc_u32" | "v_mul_lo_u32" => {
-                let (a, b) = (s(self, 0)?, s(self, 1)?);
-                let (op, a, b) = match name {
-                    "v_and_b32" => (Bin::And, a, b),
-                    "v_or_b32" => (Bin::Or, a, b),
-                    "v_xor_b32" => (Bin::Xor, a, b),
-                    "v_add_nc_u32" => (Bin::Add, a, b),
-                    "v_sub_nc_u32" => (Bin::Sub, a, b),
-                    "v_subrev_nc_u32" => (Bin::Sub, b, a),
-                    _ => (Bin::Mul, a, b),
-                };
-                self.s.m.bin(c, op, a, b)
-            }
-            "v_xnor_b32" => {
-                let (a, b) = (s(self, 0)?, s(self, 1)?);
-                let x = self.s.m.bin(c, Bin::Xor, a, b);
-                let ones = k(self, u32::MAX);
-                self.s.m.bin(c, Bin::Xor, x, ones)
-            }
-            "v_not_b32" => {
-                let a = s(self, 0)?;
-                let ones = k(self, u32::MAX);
-                self.s.m.bin(c, Bin::Xor, a, ones)
-            }
-            "v_lshlrev_b32" | "v_lshrrev_b32" | "v_ashrrev_i32" => {
-                let (sh, a) = (s(self, 0)?, s(self, 1)?);
-                let sh = m31(self, sh);
-                let op = match name {
-                    "v_lshlrev_b32" => Bin::Shl,
-                    "v_lshrrev_b32" => Bin::LShr,
-                    _ => Bin::AShr,
-                };
-                self.s.m.bin(c, op, a, sh)
-            }
             "v_lshl_add_u32" | "v_lshl_or_b32" | "v_add_lshl_u32" | "v_and_or_b32"
             | "v_or3_b32" | "v_xad_u32" | "v_add3_u32" | "v_xor3_b32" => {
                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
@@ -103,17 +77,6 @@ impl<'a> Lower<'a> {
                 let x = self.s.m.bin(c, Bin::And, m, a);
                 let y = self.s.m.bin(c, Bin::And, nm, b);
                 self.s.m.bin(c, Bin::Or, x, y)
-            }
-            "v_max_i32" | "v_min_i32" | "v_max_u32" | "v_min_u32" => {
-                let (a, b) = (s(self, 0)?, s(self, 1)?);
-                let p = match name {
-                    "v_max_i32" => pred::SGT,
-                    "v_min_i32" => pred::SLT,
-                    "v_max_u32" => pred::IUGT,
-                    _ => pred::IULT,
-                };
-                let t = self.s.m.cmp(c, p, a, b);
-                self.s.m.select(c, t, a, b)
             }
             "v_mul_hi_u32" | "v_mul_hi_i32" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
@@ -572,4 +535,30 @@ impl<'a> Lower<'a> {
         }
     }
 
+}
+
+
+// Typed production VALU mapping. The existing vector write/EXEC path stays
+// outside the recipe; SCC is never requested for these instructions.
+fn vector32_recipe(name:&str)->Option<(Scalar32Op,bool)> {
+    use Scalar32Op::*;
+    Some(match name {
+        "v_and_b32"=>(Logic(Bin::And,false,false),false),
+        "v_or_b32"=>(Logic(Bin::Or,false,false),false),
+        "v_xor_b32"=>(Logic(Bin::Xor,false,false),false),
+        "v_xnor_b32"=>(Logic(Bin::Xor,false,true),false),
+        "v_not_b32"=>(Not,false),
+        "v_add_nc_u32"=>(Add(false),false),
+        "v_sub_nc_u32"=>(Sub(false),false),
+        "v_subrev_nc_u32"=>(Sub(false),true),
+        "v_mul_lo_u32"=>(Mul,false),
+        "v_lshlrev_b32"=>(Shift(Bin::Shl),true),
+        "v_lshrrev_b32"=>(Shift(Bin::LShr),true),
+        "v_ashrrev_i32"=>(Shift(Bin::AShr),true),
+        "v_min_u32"=>(MinMax(pred::IULT),false),
+        "v_max_u32"=>(MinMax(pred::IUGT),false),
+        "v_min_i32"=>(MinMax(pred::SLT),false),
+        "v_max_i32"=>(MinMax(pred::SGT),false),
+        _=>return None,
+    })
 }

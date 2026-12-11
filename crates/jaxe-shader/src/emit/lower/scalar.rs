@@ -347,22 +347,6 @@ impl<'a> Lower<'a> {
                 let w = self.s.m.bin(c, Bin::And, w, k127);
                 (self.bfe(a, b, w, name == "s_bfe_i32"), None)
             }
-            "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32" => {
-                let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let shift = u32::from(name.as_bytes()[6] - b'0');
-                let k = self.s.m.i32(shift);
-                let t = self.s.m.bin(c, Bin::Shl, a, k);
-                let r = self.s.m.bin(c, Bin::Add, t, b);
-                // SCC is the 32-bit unsigned carry-out of `(a << shift) + b`:
-                // either non-zero bits were shifted out of `a`, or `t + b` wrapped.
-                let hi_shift = self.s.m.i32(32 - shift);
-                let hi = self.s.m.bin(c, Bin::LShr, a, hi_shift);
-                let z = self.s.m.i32(0);
-                let shift_ov = self.s.m.cmp(c, pred::NE, hi, z);
-                let add_ov = self.s.m.cmp(c, pred::IULT, r, t);
-                let carry = self.s.m.bin(c, Bin::Or, shift_ov, add_ov);
-                (r, Some(carry))
-            }
             "s_abs_i32" => {
                 let a = src32(self, 0)?;
                 let z = self.s.m.i32(0);
@@ -467,7 +451,7 @@ impl<'a> Lower<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Scalar32Op {
     Move, MoveImm, Not, Logic(Bin, bool, bool), Shift(Bin),
-    Add(bool), AddImm, Sub(bool), Mul, MulImm, MinMax(u8),
+    Add(bool), AddImm, Sub(bool), Mul, MulImm, MinMax(u8), ShiftAdd(u8),
 }
 
 impl Scalar32Op {
@@ -491,6 +475,8 @@ impl Scalar32Op {
             "s_mul_i32" => Mul, "s_mulk_i32" => MulImm,
             "s_min_u32" => MinMax(pred::IULT), "s_max_u32" => MinMax(pred::IUGT),
             "s_min_i32" => MinMax(pred::SLT), "s_max_i32" => MinMax(pred::SGT),
+            "s_lshl1_add_u32" => ShiftAdd(1), "s_lshl2_add_u32" => ShiftAdd(2),
+            "s_lshl3_add_u32" => ShiftAdd(3), "s_lshl4_add_u32" => ShiftAdd(4),
             _ => return None,
         })
     }
@@ -547,6 +533,20 @@ impl Scalar32Op {
                 };
                 (r,scc)
             }
+            ShiftAdd(shift) => {
+                let k = e.word(u32::from(shift));
+                let shifted = e.bin(Bin::Shl,a,k);
+                let r = e.bin(Bin::Add,shifted,rhs());
+                let cc = if need_scc {
+                    let k = e.word(32-u32::from(shift));
+                    let hi = e.bin(Bin::LShr,a,k);
+                    let z = e.word(0);
+                    let lost = e.cmp(pred::NE,hi,z);
+                    let carry = e.cmp(pred::IULT,r,shifted);
+                    Some(e.or_condition(lost,carry))
+                } else { None };
+                (r,cc)
+            }
             Mul | MulImm => (e.bin(Bin::Mul,a,rhs()),None),
             MinMax(p) => {
                 let b = rhs();
@@ -565,6 +565,7 @@ trait Scalar32Emitter {
     fn bin(&mut self, op: Bin, a: Self::Word, b: Self::Word) -> Self::Word;
     fn cmp(&mut self, p: u8, a: Self::Word, b: Self::Word) -> Self::Condition;
     fn select(&mut self, c: Self::Condition, a: Self::Word, b: Self::Word) -> Self::Word;
+    fn or_condition(&mut self, a: Self::Condition, b: Self::Condition) -> Self::Condition;
 }
 
 struct Scalar32Dxil<'m> {
@@ -578,6 +579,7 @@ impl Scalar32Emitter for Scalar32Dxil<'_> {
     fn bin(&mut self,op:Bin,a:V,b:V)->V { self.module.bin(self.block,op,a,b) }
     fn cmp(&mut self,p:u8,a:V,b:V)->V { self.module.cmp(self.block,p,a,b) }
     fn select(&mut self,c:V,a:V,b:V)->V { self.module.select(self.block,c,a,b) }
+    fn or_condition(&mut self,a:V,b:V)->V { self.module.bin(self.block,Bin::Or,a,b) }
 }
 
 #[cfg(test)]
@@ -604,6 +606,7 @@ mod nte2_scalar_production_tests {
             }
         }
         fn select(&mut self,c:bool,a:u32,b:u32)->u32 { if c {a}else{b} }
+        fn or_condition(&mut self,a:bool,b:bool)->bool { a || b }
     }
 
     fn verify(a:u32,b:u32) {
@@ -631,6 +634,12 @@ mod nte2_scalar_production_tests {
             ("s_min_u32",a.min(b),Some(a<b)),("s_max_u32",a.max(b),Some(a>b)),
             ("s_min_i32",sa.min(sb) as u32,Some(sa<sb)),("s_max_i32",sa.max(sb) as u32,Some(sa>sb)),
         ];
+        for (shift,name) in [(1,"s_lshl1_add_u32"),(2,"s_lshl2_add_u32"),(3,"s_lshl3_add_u32"),(4,"s_lshl4_add_u32")] {
+            let wide=(u64::from(a)<<shift)+u64::from(b);
+            let op=Scalar32Op::decode(name).unwrap();
+            assert_eq!(op.emit(&mut Cpu,a,Some(b),true),(wide as u32,Some(wide>u64::from(u32::MAX))));
+            assert_eq!(op.emit(&mut Cpu,a,Some(b),false),(wide as u32,None));
+        }
         for (name,want,cc) in cases {
             let op=Scalar32Op::decode(name).unwrap();
             let first=if op==Scalar32Op::MoveImm {a as i16 as i32 as u32}else{a};
@@ -650,6 +659,45 @@ mod nte2_scalar_production_tests {
             verify(seed as u32,(seed>>32) as u32);
         }
     }
+    #[test]
+    fn vector_integer_recipes_and_source_order() {
+        let edges=[0,1,31,32,63,64,0x7fffffff,0x80000000,u32::MAX];
+        for a in edges { for b in edges {
+            let cases=[
+                ("v_and_b32",a&b),("v_or_b32",a|b),("v_xor_b32",a^b),
+                ("v_xnor_b32",!(a^b)),("v_not_b32",!a),
+                ("v_add_nc_u32",a.wrapping_add(b)),("v_sub_nc_u32",a.wrapping_sub(b)),
+                ("v_subrev_nc_u32",b.wrapping_sub(a)),("v_mul_lo_u32",a.wrapping_mul(b)),
+                ("v_lshlrev_b32",b.wrapping_shl(a)),("v_lshrrev_b32",b.wrapping_shr(a)),
+                ("v_ashrrev_i32",(b as i32).wrapping_shr(a) as u32),
+                ("v_min_u32",a.min(b)),("v_max_u32",a.max(b)),
+                ("v_min_i32",(a as i32).min(b as i32) as u32),
+                ("v_max_i32",(a as i32).max(b as i32) as u32),
+            ];
+            for (name,want) in cases {
+                let (op,reverse)=vector32_recipe(name).unwrap();
+                let (a,b)=if reverse {(b,a)} else {(a,b)};
+                assert_eq!(op.emit(&mut Cpu,a,(!op.unary()).then_some(b),false),(want,None),"{name}");
+            }
+        }}
+        assert!(vector32_recipe("v_add_f32").is_none());
+        assert!(vector32_recipe("v_add_co_u32").is_none());
+    }
+
+    #[test]
+    fn lane_masks_all_bits_and_wave_boundaries() {
+        for pattern in [0u64,1,1<<31,1<<32,1<<63,0xaaaa_5555_5555_aaaa,u64::MAX] {
+            for lane in 0..64u32 {
+                assert_eq!(lane_mask_word(&mut Cpu,lane,pattern as u32,Some((pattern>>32) as u32)),
+                    pattern & (1u64<<lane)!=0);
+                if lane<32 {
+                    assert_eq!(lane_mask_word(&mut Cpu,lane,pattern as u32,None),
+                        (pattern as u32)&(1u32<<lane)!=0);
+                }
+            }
+        }
+    }
+
     #[test]
     fn unsupported_operations_remain_legacy() {
         for name in ["s_addc_u32","s_cselect_b32","s_mov_b64","s_and_saveexec_b64","s_barrier","v_add_u32"] {

@@ -291,7 +291,7 @@ impl<'a> Lower<'a> {
     // the host the unused vertex and primitive slots. Pass the program's own
     // counts if that shows in frame time.
     fn mesh_prologue(&mut self, mut mesh: super::shader::Mesh) -> Result<(), Why> {
-        let threads = self.s.threads.expect("mesh")[0];
+        let threads=mesh_group_threads(self.s.threads).ok_or("invalid mesh group dimensions")?;
         if mesh.topology != 2 {
             return Err("a mesh shader not drawing triangles");
         }
@@ -382,7 +382,8 @@ impl<'a> Lower<'a> {
         let (Some((_, base)), Some(mesh)) = (self.mesh_counts, self.s.mesh) else {
             return;
         };
-        let threads = self.s.threads.expect("mesh")[0];
+        // mesh_prologue has already validated the complete XYZ group.
+        let threads=mesh_group_threads(self.s.threads).expect("validated mesh group");
         let lds = self.s.lds();
         let c = self.cur;
         let at = self.s.m.i32(base);

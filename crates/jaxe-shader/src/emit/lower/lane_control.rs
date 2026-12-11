@@ -355,23 +355,7 @@ impl<'a> Lower<'a> {
         } else {
             self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, self.s.t.i32, 111, &[])
         };
-        let (k31, k32, one, z) = (
-            self.s.m.i32(31),
-            self.s.m.i32(32),
-            self.s.m.i32(1),
-            self.s.m.i32(0),
-        );
-        let word = match hi {
-            Some(hi) => {
-                let low = self.s.m.cmp(at, pred::IULT, lane, k32);
-                self.s.m.select(at, low, lo, hi)
-            }
-            None => lo,
-        };
-        let sh = self.s.m.bin(at, Bin::And, lane, k31);
-        let t = self.s.m.bin(at, Bin::LShr, word, sh);
-        let t = self.s.m.bin(at, Bin::And, t, one);
-        self.s.m.cmp(at, pred::NE, t, z)
+        lane_mask_word(&mut Scalar32Dxil {module:&mut self.s.m,block:at},lane,lo,hi)
     }
 
     fn guard(&mut self, b: usize, i: usize) -> Result<Option<V>, Why> {
@@ -750,4 +734,23 @@ impl<'a> Lower<'a> {
         })
     }
 
+}
+
+
+// Shared word-level EXEC/VCC mask lowering for console lanes. Preserve the
+// existing lane numbering and wave exchange policy; mask every shift so
+// neither word can generate an out-of-range LLVM shift.
+fn lane_mask_word<E:Scalar32Emitter>(e:&mut E,lane:E::Word,lo:E::Word,hi:Option<E::Word>)->E::Condition {
+    let k31=e.word(31);
+    let word=if let Some(hi)=hi {
+        let k32=e.word(32);
+        let low=e.cmp(pred::IULT,lane,k32);
+        e.select(low,lo,hi)
+    } else {lo};
+    let shift=e.bin(Bin::And,lane,k31);
+    let t=e.bin(Bin::LShr,word,shift);
+    let one=e.word(1);
+    let bit=e.bin(Bin::And,t,one);
+    let zero=e.word(0);
+    e.cmp(pred::NE,bit,zero)
 }

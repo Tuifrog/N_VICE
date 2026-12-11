@@ -1,6 +1,6 @@
 # N_VICE
 
-Development preview 0.6.0-preview.38. Unofficial fork of JAXE. Licensed under GPL-3.0-or-later; see LICENSE, README.upstream.md and third-party notices. Use synthetic or authorized workloads. Historical development reports remain in prior source archives.
+Development preview 0.6.0-preview.39. Unofficial fork of JAXE. Licensed under GPL-3.0-or-later; see LICENSE, README.upstream.md and third-party notices. Use synthetic or authorized workloads. Historical development reports remain in prior source archives.
 
 ## Build (Windows x64 / MSVC)
 
@@ -11,7 +11,7 @@ powershell -ExecutionPolicy Bypass -File .\release\Build-N_VICE.ps1
 .\release\bin\N_VICE.exe opt-version
 ```
 
-Expected identity: `JAXE_OPT_VERSION=0.6.0-preview.38`. Launch `release/N_VICE Launcher.cmd`. The bundled runtime DLLs and shader snapshots originate from the user-supplied binary JAXE v2026.12.06.13 archive. The executable is built locally; the build helper copies newly built replacement shaders. Original artwork is retained in assets/TG.webp and release/N_VICE.ico. Third-party licenses apply; verify redistribution rights before publishing. No original executable, saves or optional mod menu are bundled.
+Expected identity: `JAXE_OPT_VERSION=0.6.0-preview.39`. Launch `release/N_VICE Launcher.cmd`. The bundled runtime DLLs and shader snapshots originate from the user-supplied binary JAXE v2026.12.06.13 archive. The executable is built locally; the build helper copies newly built replacement shaders. Original artwork is retained in assets/TG.webp and release/N_VICE.ico. Third-party licenses apply; verify redistribution rights before publishing. No original executable, saves or optional mod menu are bundled.
 
 ## Preview 15 — consolidated launcher and memory policy
 
@@ -151,3 +151,8 @@ Run `cargo test --locked --release --target x86_64-pc-windows-msvc -p jaxe-gpu -
 The production GFX10 lowerer now dispatches 25 scalar 32-bit opcodes through a typed ALU recipe shared by DXIL emission and CPU semantic tests. Signed add/subtract and sign-extended add-immediate produce SCC signed overflow (RDNA ISA); unsigned arithmetic uses carry/borrow. Existing operand, mask, and unsupported opcode paths are unchanged. Test coverage includes 169 boundary operand pairs and 4096 pseudorandom pairs, every opcode with and without SCC requested; tests exercise the same recipe with a CPU emitter and an independent Rust reference, not a DXIL validator or GPU execution. This is a functional translator change: the existing exact-source fingerprint deliberately changes, so historical translated DXIL entries are not served under the new identity. Do not delete caches; keep Preview 37 as a warm-cache fallback. PSO rebuilds can cause temporary severe stutter. No new launcher switches. No GPU timing or crash correction claimed. NTE2 standalone example remains intact. Windows compilation and GPU validation pending.
 
 Run `cargo test --locked --release --target x86_64-pc-windows-msvc -p jaxe-shader --lib nte2_scalar_production_tests` and `cargo test --locked --release --target x86_64-pc-windows-msvc -p jaxe-gpu --lib shader_cache_compat::tests`. Warm the new cache before comparing performance. Reference: AMD RDNA 1.0/2 ISA, scalar arithmetic and SCC.
+
+
+## Preview 39 — NTE2 four-track production batch
+
+1. SALU: four shift-add operations moved into the typed recipe, preserving the existing unsigned overflow rule and testing against wide arithmetic. 2. VALU: 16 integer opcodes now use the shared recipe, preserving operand read order, REV semantics, SDWA/DPP and existing guarded writes. 3. EXEC/VCC: numeric lane-mask extraction now shares a testable lowering recipe; wave selection, exchange and structural masks are unchanged. 4. Mesh: static vertex/primitive/index bounds use a checked XYZ group product, zero output limits are guarded, and primitive initialization uses the same flattened group size. Exact dynamic output counts, descriptor ownership and GPU crash root cause remain unresolved. This is not a replacement of all four subsystems. Existing cache source fingerprints deliberately change; no stale DXIL reuse, no cache deletion, no new launcher settings. Run `cargo test --locked --release --target x86_64-pc-windows-msvc -p jaxe-shader --lib nte2_` and the GPU cache compatibility tests before building. Windows compilation and GPU execution are not verified here.
