@@ -532,6 +532,7 @@ include!("lower/lds.rs");
 include!("lower/dispatch.rs");
 include!("lower/scalar.rs");
 include!("lower/resources.rs");
+include!("lower/float_recipes.rs");
 include!("lower/vector.rs");
 include!("lower/numeric_formats.rs");
 include!("lower/integer_compare.rs");

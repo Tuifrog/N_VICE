@@ -219,6 +219,20 @@ impl<'a> Lower<'a> {
         if let Some(op) = name.strip_prefix("v_pk_") {
             return self.packed16(inst, op, guard);
         }
+        if let Some((op, inputs, accumulator)) = Float32Op::decode(opcode) {
+            let a = f(self, 0)?;
+            let b = if inputs >= 2 { Some(f(self, 1)?) } else { None };
+            let third = if accumulator {
+                let Some(Operand::Vector { reg, .. }) = v.dst else { return Err("an accumulator"); };
+                let acc = inst.read(Reg::V(reg)).ok_or("an accumulator")?;
+                Some(match self.floats.get(&acc) {
+                    Some(&x) => x,
+                    None => { let x = self.i32_of(acc)?; self.as_float(x) }
+                })
+            } else if inputs == 3 { Some(f(self, 2)?) } else { None };
+            let result = op.emit(&mut Float32Dxil { lower: self, inst }, a, b, third);
+            return float(self, result);
+        }
         match opcode {
             Operation::VMadU64U32 => {
                 // a * b + c, c and the result 64 bits wide; the carry out
@@ -408,26 +422,6 @@ impl<'a> Lower<'a> {
                 let a = s(self, 0)?;
                 int(self, a)
             }
-            Operation::VAddF32 | Operation::VSubF32 | Operation::VSubrevF32 | Operation::VMulF32 | Operation::VMulLegacyF32
-            | Operation::VMaxF32 | Operation::VMinF32 => {
-                let (a, bb) = (f(self, 0)?, f(self, 1)?);
-                let r = match opcode {
-                    Operation::VAddF32 => self.s.m.bin(c, Bin::Add, a, bb),
-                    Operation::VSubF32 => self.s.m.bin(c, Bin::Sub, a, bb),
-                    Operation::VSubrevF32 => self.s.m.bin(c, Bin::Sub, bb, a),
-                    Operation::VMulF32 => self.s.m.bin(c, Bin::Mul, a, bb),
-                    Operation::VMulLegacyF32 => self.legacy_mul(inst, a, bb),
-                    Operation::VMaxF32 => self.max_min(true, a, bb),
-                    _ => self.max_min(false, a, bb),
-                };
-                float(self, r)
-            }
-            Operation::VFmaF32 | Operation::VFmaakF32 | Operation::VFmamkF32 => {
-                // shortcut: DXIL has no fused f32 multiply-add; FMad lets the driver fuse.
-                let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let r = self.fmad(a, bb, cc);
-                float(self, r)
-            }
             Operation::VDivScaleF32 => {
                 // RDNA2 ISA: src0 = value to scale, src1 = denominator, src2 = numerator.
                 let (a, den, num) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
@@ -576,88 +570,6 @@ impl<'a> Lower<'a> {
                 let r = self.s.m.select(c, n_nan, n_qnan, r);
                 let rf = self.as_float(r);
                 float(self, rf)
-            }
-            Operation::VFmacF32 | Operation::VMacF32 | Operation::VMacLegacyF32 => {
-                let (a, bb) = (f(self, 0)?, f(self, 1)?);
-                let Some(Operand::Vector { reg, .. }) = v.dst else {
-                    return Err("an accumulator");
-                };
-                let acc = inst.read(Reg::V(reg)).ok_or("an accumulator")?;
-                let acc = match self.floats.get(&acc) {
-                    Some(&x) => x,
-                    None => {
-                        let x = self.i32_of(acc)?;
-                        self.as_float(x)
-                    }
-                };
-                let r = match opcode {
-                    Operation::VFmacF32 => self.fmad(a, bb, acc),
-                    Operation::VMacF32 => {
-                        let m = self.s.m.bin(c, Bin::Mul, a, bb);
-                        self.s.m.bin(c, Bin::Add, m, acc)
-                    }
-                    _ => {
-                        let m = self.legacy_mul(inst, a, bb);
-                        self.s.m.bin(c, Bin::Add, m, acc)
-                    }
-                };
-                float(self, r)
-            }
-            Operation::VMadF32 | Operation::VMadakF32 | Operation::VMadmkF32 | Operation::VMadLegacyF32 => {
-                let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let m = if opcode == Operation::VMadLegacyF32 {
-                    self.legacy_mul(inst, a, bb)
-                } else {
-                    self.s.m.bin(c, Bin::Mul, a, bb)
-                };
-                let r = self.s.m.bin(c, Bin::Add, m, cc);
-                float(self, r)
-            }
-            Operation::VMax3F32 | Operation::VMin3F32 | Operation::VMed3F32 => {
-                let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let r = match opcode {
-                    Operation::VMax3F32 => {
-                        let t = self.max_min(true, a, bb);
-                        self.max_min(true, t, cc)
-                    }
-                    Operation::VMin3F32 => {
-                        let t = self.max_min(false, a, bb);
-                        self.max_min(false, t, cc)
-                    }
-                    _ => self.med3(a, bb, cc),
-                };
-                float(self, r)
-            }
-            Operation::VRcpF32 | Operation::VRcpIflagF32 => {
-                // shortcut: the hardware reciprocal is approximate (1 ULP); this divides.
-                let a = f(self, 0)?;
-                let one = self.s.m.f32(1.0f32.to_bits());
-                let r = self.s.m.bin(c, Bin::SDiv, one, a);
-                float(self, r)
-            }
-            Operation::VRsqF32 | Operation::VSqrtF32 | Operation::VLogF32 | Operation::VExpF32 | Operation::VFractF32
-            | Operation::VTruncF32 | Operation::VFloorF32 | Operation::VCeilF32 | Operation::VRndneF32 | Operation::VSinF32
-            | Operation::VCosF32 => {
-                let a = f(self, 0)?;
-                let op = match opcode {
-                    Operation::VRsqF32 => 25,
-                    Operation::VSqrtF32 => 24,
-                    Operation::VLogF32 => 23,
-                    Operation::VExpF32 => 21,
-                    Operation::VFractF32 => 22,
-                    Operation::VTruncF32 => 29,
-                    Operation::VFloorF32 => 27,
-                    Operation::VCeilF32 => 28,
-                    Operation::VRndneF32 => 26,
-                    Operation::VSinF32 => 13,
-                    _ => 12,
-                };
-                let r = match op {
-                    12 | 13 => self.trig_turns(a, op == 12),
-                    22 => self.fract(a, 1.0, f32::from_bits(0x3F7F_FFFF)),
-                    _ => self.unary(op, a),
-                };
-                float(self, r)
             }
             Operation::VCvtI32F32 | Operation::VCvtU32F32 | Operation::VCvtFlrI32F32 | Operation::VCvtRpiI32F32 => {
                 let mut a = f(self, 0)?;

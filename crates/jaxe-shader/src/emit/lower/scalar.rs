@@ -185,37 +185,24 @@ impl<'a> Lower<'a> {
                     self.set(lo, Val::I32(r));
                     Ok(())
                 }
-                Operation::SAndB64 | Operation::SOrB64 | Operation::SXorB64 | Operation::SAndn2B64 | Operation::SOrn2B64
-                | Operation::SNandB64 | Operation::SNorB64 | Operation::SXnorB64 | Operation::SNotB64 => {
-                    let ones = self.s.m.i32(u32::MAX);
-                    let mut r = Vec::new();
+                Operation::SAndB64 | Operation::SOrB64 | Operation::SXorB64
+                | Operation::SAndn2B64 | Operation::SOrn2B64 | Operation::SNandB64
+                | Operation::SNorB64 | Operation::SXnorB64 | Operation::SNotB64 => {
+                    // The same bit-level recipe is authoritative for 32-bit,
+                    // 64-bit (each word), and VALU integer logical operations.
+                    let op = Scalar32Op::decode(opcode).expect("wide logical recipe");
+                    let mut result = [self.s.m.i32(0); 2];
                     for h in 0..2u8 {
                         let a = half(self, 0, h)?;
-                        let x = if opcode == Operation::SNotB64 {
-                            self.s.m.bin(c, Bin::Xor, a, ones)
-                        } else {
-                            let mut b = half(self, 1, h)?;
-                            if matches!(opcode, Operation::SAndn2B64 | Operation::SOrn2B64) {
-                                b = self.s.m.bin(c, Bin::Xor, b, ones);
-                            }
-                            let op = match opcode {
-                                Operation::SAndB64 | Operation::SAndn2B64 | Operation::SNandB64 => Bin::And,
-                                Operation::SOrB64 | Operation::SOrn2B64 | Operation::SNorB64 => Bin::Or,
-                                _ => Bin::Xor,
-                            };
-                            let x = self.s.m.bin(c, op, a, b);
-                            if matches!(opcode, Operation::SNandB64 | Operation::SNorB64 | Operation::SXnorB64) {
-                                self.s.m.bin(c, Bin::Xor, x, ones)
-                            } else {
-                                x
-                            }
-                        };
-                        r.push(x);
+                        let b = if op.unary() { None } else { Some(half(self, 1, h)?) };
+                        result[usize::from(h)] = op.emit(
+                            &mut Scalar32Dxil { module: &mut self.s.m, block: c }, a, b, false
+                        ).0;
                     }
-                    self.set(lo, Val::I32(r[0]));
-                    self.set(hi, Val::I32(r[1]));
-                    let s = nonzero(self, r[0], r[1]);
-                    self.set(scc, Val::Bit(s));
+                    self.set(lo, Val::I32(result[0]));
+                    self.set(hi, Val::I32(result[1]));
+                    let condition = nonzero(self, result[0], result[1]);
+                    self.set(scc, Val::Bit(condition));
                     Ok(())
                 }
                 Operation::SLshlB64 | Operation::SLshrB64 | Operation::SAshrI64 => {
@@ -258,6 +245,26 @@ impl<'a> Lower<'a> {
                     }
                     Ok(())
                 }
+                Operation::SCmovB64 => {
+                    let cond = self.scc_in(inst)?;
+                    let code = dst_code.ok_or("a missing conditional move destination")?;
+                    for (h, target) in [(0u8, lo), (1, hi)] {
+                        let source = half(self, 0, h)?;
+                        let old = self.i32_of(inst.read(Reg::S(code + h)).ok_or("an unread conditional destination")?)?;
+                        let r = self.s.m.select(c, cond, source, old);
+                        self.set(target, Val::I32(r));
+                    }
+                    Ok(())
+                }
+                Operation::SBrevB64 => {
+                    let (a, b) = (half(self, 0, 0)?, half(self, 0, 1)?);
+                    let i32t = self.s.t.i32;
+                    let low = self.s.op(c, "unary.i32", Attr::ReadNone, i32t, 30, &[b]);
+                    let high = self.s.op(c, "unary.i32", Attr::ReadNone, i32t, 30, &[a]);
+                    self.set(lo, Val::I32(low));
+                    self.set(hi, Val::I32(high));
+                    Ok(())
+                }
                 Operation::SCselectB64 => {
                     let cond = self.scc_in(inst)?;
                     for (h, v) in [(0, lo), (1, hi)] {
@@ -284,6 +291,22 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let (r, carry): (V, Option<V>) = match opcode {
+            Operation::SCmovB32 | Operation::SCmovkI32 => {
+                let condition = self.scc_in(inst)?;
+                let old = self.operand(inst, dst.as_ref().ok_or("a missing conditional destination")?)?;
+                let source = if opcode == Operation::SCmovkI32 { sext16(self) } else { src32(self, 0)? };
+                (self.s.m.select(c, condition, source, old), None)
+            }
+            Operation::SPackLlB32B16 | Operation::SPackLhB32B16 | Operation::SPackHhB32B16 => {
+                let (a, b) = (src32(self, 0)?, src32(self, 1)?);
+                let shift = self.s.m.i32(16);
+                let mask = self.s.m.i32(0xffff);
+                let a = if opcode == Operation::SPackHhB32B16 { self.s.m.bin(c, Bin::LShr, a, shift) } else { a };
+                let a = self.s.m.bin(c, Bin::And, a, mask);
+                let b = if opcode == Operation::SPackLlB32B16 { self.s.m.bin(c, Bin::Shl, b, shift) }
+                    else { let high = self.s.m.i32(0xffff0000); self.s.m.bin(c, Bin::And, b, high) };
+                (self.s.m.bin(c, Bin::Or, a, b), None)
+            }
             Operation::SCselectB32 => {
                 let cond = self.scc_in(inst)?;
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
@@ -410,26 +433,7 @@ impl<'a> Lower<'a> {
     /// `a + b (+ cin)` or `a - b (- cin)` with the carry (borrow) out, as the
     /// scalar and vector add-with-carry instructions set it.
     fn add_sub_carry(&mut self, c: usize, add: bool, a: V, b: V, cin: Option<V>) -> (V, V) {
-        let op = if add { Bin::Add } else { Bin::Sub };
-        let mut r = self.s.m.bin(c, op, a, b);
-        // Without a carry in: a + b wraps below a; a - b borrows when a < b.
-        let mut carry = if add {
-            self.s.m.cmp(c, pred::IULT, r, a)
-        } else {
-            self.s.m.cmp(c, pred::IULT, a, b)
-        };
-        if let Some(cin) = cin {
-            let one = self.s.m.cast(c, Cast::ZExt, cin, self.s.t.i32);
-            let t = r;
-            r = self.s.m.bin(c, op, t, one);
-            // The carry in carries on when the partial result is all ones
-            // (add) or zero (sub).
-            let edge = self.s.m.i32(if add { u32::MAX } else { 0 });
-            let at_edge = self.s.m.cmp(c, pred::EQ, t, edge);
-            let more = self.s.m.bin(c, Bin::And, cin, at_edge);
-            carry = self.s.m.bin(c, Bin::Or, carry, more);
-        }
-        (r, carry)
+        carry32(&mut Scalar32Dxil { module: &mut self.s.m, block: c }, add, a, b, cin)
     }
 
     fn scc_in(&mut self, inst: &Inst) -> Result<V, Why> {
@@ -455,15 +459,15 @@ impl Scalar32Op {
     fn decode(opcode: Operation) -> Option<Self> {
         use Scalar32Op::*;
         Some(match opcode {
-            Operation::SMovB32 => Move, Operation::SMovkI32 => MoveImm, Operation::SNotB32 => Not,
-            Operation::SAndB32 => Logic(Bin::And,false,false),
-            Operation::SOrB32 => Logic(Bin::Or,false,false),
-            Operation::SXorB32 => Logic(Bin::Xor,false,false),
-            Operation::SAndn2B32 => Logic(Bin::And,true,false),
-            Operation::SOrn2B32 => Logic(Bin::Or,true,false),
-            Operation::SNandB32 => Logic(Bin::And,false,true),
-            Operation::SNorB32 => Logic(Bin::Or,false,true),
-            Operation::SXnorB32 => Logic(Bin::Xor,false,true),
+            Operation::SMovB32 => Move, Operation::SMovkI32 => MoveImm, Operation::SNotB32 | Operation::SNotB64 => Not,
+            Operation::SAndB32 | Operation::SAndB64 => Logic(Bin::And,false,false),
+            Operation::SOrB32 | Operation::SOrB64 => Logic(Bin::Or,false,false),
+            Operation::SXorB32 | Operation::SXorB64 => Logic(Bin::Xor,false,false),
+            Operation::SAndn2B32 | Operation::SAndn2B64 => Logic(Bin::And,true,false),
+            Operation::SOrn2B32 | Operation::SOrn2B64 => Logic(Bin::Or,true,false),
+            Operation::SNandB32 | Operation::SNandB64 => Logic(Bin::And,false,true),
+            Operation::SNorB32 | Operation::SNorB64 => Logic(Bin::Or,false,true),
+            Operation::SXnorB32 | Operation::SXnorB64 => Logic(Bin::Xor,false,true),
             Operation::SLshlB32 => Shift(Bin::Shl), Operation::SLshrB32 => Shift(Bin::LShr),
             Operation::SAshrI32 => Shift(Bin::AShr),
             Operation::SAddU32 => Add(false), Operation::SAddI32 => Add(true),
@@ -563,6 +567,26 @@ trait Scalar32Emitter {
     fn cmp(&mut self, p: u8, a: Self::Word, b: Self::Word) -> Self::Condition;
     fn select(&mut self, c: Self::Condition, a: Self::Word, b: Self::Word) -> Self::Word;
     fn or_condition(&mut self, a: Self::Condition, b: Self::Condition) -> Self::Condition;
+    fn and_condition(&mut self, a: Self::Condition, b: Self::Condition) -> Self::Condition;
+    fn condition_word(&mut self, c: Self::Condition) -> Self::Word;
+}
+
+/// Unsigned carry/borrow is shared by scalar and vector arithmetic. The
+/// intermediate carry is never converted to a signed overflow test.
+fn carry32<E: Scalar32Emitter>(e: &mut E, add: bool, a: E::Word, b: E::Word,
+    cin: Option<E::Condition>) -> (E::Word, E::Condition) {
+    let op = if add { Bin::Add } else { Bin::Sub };
+    let mut result = e.bin(op, a, b);
+    let mut carry = if add { e.cmp(pred::IULT, result, a) } else { e.cmp(pred::IULT, a, b) };
+    if let Some(cin) = cin {
+        let incoming = e.condition_word(cin);
+        let edge = e.word(if add { u32::MAX } else { 0 });
+        let at_edge = e.cmp(pred::EQ, result, edge);
+        let more = e.and_condition(cin, at_edge);
+        carry = e.or_condition(carry, more);
+        result = e.bin(op, result, incoming);
+    }
+    (result, carry)
 }
 
 struct Scalar32Dxil<'m> {
@@ -577,6 +601,11 @@ impl Scalar32Emitter for Scalar32Dxil<'_> {
     fn cmp(&mut self,p:u8,a:V,b:V)->V { self.module.cmp(self.block,p,a,b) }
     fn select(&mut self,c:V,a:V,b:V)->V { self.module.select(self.block,c,a,b) }
     fn or_condition(&mut self,a:V,b:V)->V { self.module.bin(self.block,Bin::Or,a,b) }
+    fn and_condition(&mut self,a:V,b:V)->V { self.module.bin(self.block,Bin::And,a,b) }
+    fn condition_word(&mut self,c:V)->V {
+        let t = self.module.int(32);
+        self.module.cast(self.block,Cast::ZExt,c,t)
+    }
 }
 
 #[cfg(test)]
@@ -597,13 +626,15 @@ mod nte2_scalar_production_tests {
         }
         fn cmp(&mut self,p:u8,a:u32,b:u32)->bool {
             match p {
-                pred::NE=>a!=b, pred::IULT=>a<b, pred::IUGT=>a>b,
+                pred::EQ=>a==b, pred::NE=>a!=b, pred::IULT=>a<b, pred::IUGT=>a>b,
                 pred::SLT=>(a as i32)<(b as i32), pred::SGT=>(a as i32)>(b as i32),
                 _=>panic!("unexpected predicate"),
             }
         }
         fn select(&mut self,c:bool,a:u32,b:u32)->u32 { if c {a}else{b} }
         fn or_condition(&mut self,a:bool,b:bool)->bool { a || b }
+        fn and_condition(&mut self,a:bool,b:bool)->bool { a && b }
+        fn condition_word(&mut self,c:bool)->u32 { u32::from(c) }
     }
 
     fn verify(a:u32,b:u32) {
@@ -696,7 +727,37 @@ mod nte2_scalar_production_tests {
     }
 
     #[test]
-    fn unsupported_operations_remain_legacy() {
+    fn carry_borrow_reference_all_boundary_pairs() {
+        let edge = [0, 1, 2, 31, 32, 0x7fff_ffff, 0x8000_0000, u32::MAX-1, u32::MAX];
+        for a in edge { for b in edge { for incoming in [None, Some(false), Some(true)] {
+            let cin = u32::from(incoming.unwrap_or(false));
+            let sum = u64::from(a) + u64::from(b) + u64::from(cin);
+            assert_eq!(carry32(&mut Cpu,true,a,b,incoming), (sum as u32, sum > u64::from(u32::MAX)));
+            let sub = i64::from(a) - i64::from(b) - i64::from(cin);
+            assert_eq!(carry32(&mut Cpu,false,a,b,incoming), (sub as u32, sub < 0));
+        }}}
+    }
+
+    #[test]
+    fn wide_logic_uses_the_same_word_semantics() {
+        let cases = [
+            (Operation::SAndB64, Operation::SAndB32),
+            (Operation::SOrB64, Operation::SOrB32),
+            (Operation::SXorB64, Operation::SXorB32),
+            (Operation::SAndn2B64, Operation::SAndn2B32),
+            (Operation::SOrn2B64, Operation::SOrn2B32),
+            (Operation::SNandB64, Operation::SNandB32),
+            (Operation::SNorB64, Operation::SNorB32),
+            (Operation::SXnorB64, Operation::SXnorB32),
+            (Operation::SNotB64, Operation::SNotB32),
+        ];
+        for (wide, narrow) in cases {
+            assert_eq!(Scalar32Op::decode(wide), Scalar32Op::decode(narrow));
+        }
+    }
+
+    #[test]
+    fn operations_outside_word_local_recipe() {
         for name in ["s_addc_u32","s_cselect_b32","s_mov_b64","s_and_saveexec_b64","s_barrier","v_add_u32"] {
             assert!(Scalar32Op::decode(Operation::from_mnemonic(name)).is_none());
         }

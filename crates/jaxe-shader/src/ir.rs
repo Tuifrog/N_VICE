@@ -16,7 +16,7 @@
 //! program's VGPR count, all read (and all written, for a destination).
 
 use crate::ShaderError;
-use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
+use crate::gfx10::{self, Fields, Flow, Instruction, Operand, Operation};
 
 /// One register dword. Scalar codes as in [`Operand::Scalar`]: 0-105 SGPRs,
 /// 106/107 VCC, 108-123 trap temporaries, 124 M0, 126/127 EXEC. Codes from
@@ -1702,6 +1702,7 @@ fn effects(
     if DROPPED.contains(&name) {
         return Ok(None);
     }
+    let opcode = inst.operation();
     let unsupported = || ShaderError::Unsupported {
         offset: inst.offset,
         what: name,
@@ -1720,9 +1721,9 @@ fn effects(
     );
     match fields {
         Fields::Sop { dst, src, .. } => {
-            if name.starts_with("s_movrel")
-                || name.starts_with("s_subvector_loop")
-                || matches!(name, "s_call_b64" | "s_rfe_b64")
+            if matches!(opcode, Operation::SMovreldB32 | Operation::SMovreldB64 | Operation::SMovrelsB32 | Operation::SMovrelsB64 | Operation::SMovrelsd2B32)
+                || matches!(opcode, Operation::SSubvectorLoopBegin | Operation::SSubvectorLoopEnd)
+                || matches!(opcode, Operation::SCallB64 | Operation::SRfeB64)
             {
                 return Err(unsupported());
             }
@@ -1732,42 +1733,42 @@ fn effects(
             if let Some(d) = dst {
                 regs(d, &mut w)?;
                 // These change (or may keep) the destination's old value.
-                if name.starts_with("s_bitset")
-                    || name.starts_with("s_cmov")
-                    || matches!(name, "s_addk_i32" | "s_mulk_i32")
+                if matches!(opcode, Operation::SBitset0B32 | Operation::SBitset0B64 | Operation::SBitset1B32 | Operation::SBitset1B64)
+                    || matches!(opcode, Operation::SCmovB32 | Operation::SCmovB64 | Operation::SCmovkI32)
+                    || matches!(opcode, Operation::SAddkI32 | Operation::SMulkI32)
                 {
                     regs(d, &mut r)?;
                 }
             }
-            if matches!(name, "s_addc_u32" | "s_subb_u32" | "s_cmovk_i32")
-                || name.starts_with("s_cselect_")
-                || name.starts_with("s_cmov_")
+            if matches!(opcode, Operation::SAddcU32 | Operation::SSubbU32 | Operation::SCmovkI32)
+                || matches!(opcode, Operation::SCselectB32 | Operation::SCselectB64)
+                || matches!(opcode, Operation::SCmovB32 | Operation::SCmovB64)
             {
                 r.push(Reg::Scc);
             }
-            if name.contains("saveexec") || name.contains("wrexec") {
+            if matches!(opcode, Operation::SAndSaveexecB32 | Operation::SAndSaveexecB64 | Operation::SAndn1SaveexecB32 | Operation::SAndn1SaveexecB64 | Operation::SAndn2SaveexecB32 | Operation::SAndn2SaveexecB64 | Operation::SNandSaveexecB32 | Operation::SNandSaveexecB64 | Operation::SNorSaveexecB32 | Operation::SNorSaveexecB64 | Operation::SOrSaveexecB32 | Operation::SOrSaveexecB64 | Operation::SOrn1SaveexecB32 | Operation::SOrn1SaveexecB64 | Operation::SOrn2SaveexecB32 | Operation::SOrn2SaveexecB64 | Operation::SXnorSaveexecB32 | Operation::SXnorSaveexecB64 | Operation::SXorSaveexecB32 | Operation::SXorSaveexecB64) || matches!(opcode, Operation::SAndn1WrexecB32 | Operation::SAndn1WrexecB64 | Operation::SAndn2WrexecB32 | Operation::SAndn2WrexecB64) {
                 r.extend(mask(EXEC));
                 w.extend(mask(EXEC));
             }
-            if writes_scc(inst.encoding, name) {
+            if writes_scc(inst.encoding, opcode) {
                 w.push(Reg::Scc);
             }
         }
-        Fields::Sopp { .. } => match name {
-            "s_cbranch_scc0" | "s_cbranch_scc1" => r.push(Reg::Scc),
-            "s_cbranch_vccz" | "s_cbranch_vccnz" => r.extend(mask(VCC)),
-            "s_cbranch_execz" | "s_cbranch_execnz" => r.extend(mask(EXEC)),
-            "s_sendmsg" | "s_sendmsghalt" => r.push(Reg::S(M0)),
-            "s_endpgm"
-            | "s_endpgm_saved"
-            | "s_endpgm_ordered_ps_done"
-            | "s_code_end"
-            | "s_branch"
-            | "s_barrier"
-            | "s_icache_inv"
-            | "s_wakeup"
-            | "s_round_mode"
-            | "s_denorm_mode" => {}
+        Fields::Sopp { .. } => match opcode {
+            Operation::SCbranchScc0 | Operation::SCbranchScc1 => r.push(Reg::Scc),
+            Operation::SCbranchVccz | Operation::SCbranchVccnz => r.extend(mask(VCC)),
+            Operation::SCbranchExecz | Operation::SCbranchExecnz => r.extend(mask(EXEC)),
+            Operation::SSendmsg | Operation::SSendmsghalt => r.push(Reg::S(M0)),
+            Operation::SEndpgm
+            | Operation::SEndpgmSaved
+            | Operation::SEndpgmOrderedPsDone
+            | Operation::SCodeEnd
+            | Operation::SBranch
+            | Operation::SBarrier
+            | Operation::SIcacheInv
+            | Operation::SWakeup
+            | Operation::SRoundMode
+            | Operation::SDenormMode => {}
             _ => return Err(unsupported()),
         },
         Fields::Smem {
@@ -1796,10 +1797,10 @@ fn effects(
             _ => return Err(unsupported()),
         },
         Fields::Valu(v) => {
-            let (src_indexed, dst_indexed) = match name {
-                "v_movrels_b32" => (true, false),
-                "v_movreld_b32" => (false, true),
-                "v_movrelsd_b32" | "v_movrelsd_2_b32" | "v_swaprel_b32" => (true, true),
+            let (src_indexed, dst_indexed) = match opcode {
+                Operation::VMovrelsB32 => (true, false),
+                Operation::VMovreldB32 => (false, true),
+                Operation::VMovrelsdB32 | Operation::VMovrelsd2B32 | Operation::VSwaprelB32 => (true, true),
                 _ => (false, false),
             };
             // v[reg + M0] for any M0 that stays inside the program's VGPRs.
@@ -1821,7 +1822,7 @@ fn effects(
                 }
             }
             // GFX10 compares into EXEC write nothing else.
-            if name.starts_with("v_cmpx") {
+            if matches!(opcode, Operation::VCmpxClassF16 | Operation::VCmpxClassF32 | Operation::VCmpxClassF64 | Operation::VCmpxEqF16 | Operation::VCmpxEqF32 | Operation::VCmpxEqF64 | Operation::VCmpxEqI16 | Operation::VCmpxEqI32 | Operation::VCmpxEqI64 | Operation::VCmpxEqU16 | Operation::VCmpxEqU32 | Operation::VCmpxEqU64 | Operation::VCmpxFF16 | Operation::VCmpxFF32 | Operation::VCmpxFF64 | Operation::VCmpxFI32 | Operation::VCmpxFI64 | Operation::VCmpxFU32 | Operation::VCmpxFU64 | Operation::VCmpxGeF16 | Operation::VCmpxGeF32 | Operation::VCmpxGeF64 | Operation::VCmpxGeI16 | Operation::VCmpxGeI32 | Operation::VCmpxGeI64 | Operation::VCmpxGeU16 | Operation::VCmpxGeU32 | Operation::VCmpxGeU64 | Operation::VCmpxGtF16 | Operation::VCmpxGtF32 | Operation::VCmpxGtF64 | Operation::VCmpxGtI16 | Operation::VCmpxGtI32 | Operation::VCmpxGtI64 | Operation::VCmpxGtU16 | Operation::VCmpxGtU32 | Operation::VCmpxGtU64 | Operation::VCmpxLeF16 | Operation::VCmpxLeF32 | Operation::VCmpxLeF64 | Operation::VCmpxLeI16 | Operation::VCmpxLeI32 | Operation::VCmpxLeI64 | Operation::VCmpxLeU16 | Operation::VCmpxLeU32 | Operation::VCmpxLeU64 | Operation::VCmpxLgF16 | Operation::VCmpxLgF32 | Operation::VCmpxLgF64 | Operation::VCmpxLtF16 | Operation::VCmpxLtF32 | Operation::VCmpxLtF64 | Operation::VCmpxLtI16 | Operation::VCmpxLtI32 | Operation::VCmpxLtI64 | Operation::VCmpxLtU16 | Operation::VCmpxLtU32 | Operation::VCmpxLtU64 | Operation::VCmpxNeI16 | Operation::VCmpxNeI32 | Operation::VCmpxNeI64 | Operation::VCmpxNeU16 | Operation::VCmpxNeU32 | Operation::VCmpxNeU64 | Operation::VCmpxNeqF16 | Operation::VCmpxNeqF32 | Operation::VCmpxNeqF64 | Operation::VCmpxNgeF16 | Operation::VCmpxNgeF32 | Operation::VCmpxNgeF64 | Operation::VCmpxNgtF16 | Operation::VCmpxNgtF32 | Operation::VCmpxNgtF64 | Operation::VCmpxNleF16 | Operation::VCmpxNleF32 | Operation::VCmpxNleF64 | Operation::VCmpxNlgF16 | Operation::VCmpxNlgF32 | Operation::VCmpxNlgF64 | Operation::VCmpxNltF16 | Operation::VCmpxNltF32 | Operation::VCmpxNltF64 | Operation::VCmpxOF16 | Operation::VCmpxOF32 | Operation::VCmpxOF64 | Operation::VCmpxTI32 | Operation::VCmpxTI64 | Operation::VCmpxTU32 | Operation::VCmpxTU64 | Operation::VCmpxTruF16 | Operation::VCmpxTruF32 | Operation::VCmpxTruF64 | Operation::VCmpxUF16 | Operation::VCmpxUF32 | Operation::VCmpxUF64) {
                 w.extend(mask(EXEC));
             } else if let Some(d) = &v.dst {
                 if dst_indexed {
@@ -1833,23 +1834,23 @@ fn effects(
             if let Some(c) = &v.carry {
                 regs(c, &mut w)?;
             }
-            match name {
-                "v_swap_b32" => {
+            match opcode {
+                Operation::VSwapB32 => {
                     regs(&v.src[0], &mut w)?;
                     if let Some(d) = &v.dst {
                         regs(d, &mut r)?;
                     }
                 }
-                "v_swaprel_b32" => {
+                Operation::VSwaprelB32 => {
                     indexed(&v.src[0], &mut w)?;
                     if let Some(d) = &v.dst {
                         indexed(d, &mut r)?;
                     }
                 }
-                "v_div_fmas_f32" | "v_div_fmas_f64" => r.extend(mask(VCC)),
+                Operation::VDivFmasF32 | Operation::VDivFmasF64 => r.extend(mask(VCC)),
                 _ => {}
             }
-            if name.starts_with("v_interp_") || src_indexed || dst_indexed {
+            if matches!(opcode, Operation::VInterpMovF32 | Operation::VInterpP1F32 | Operation::VInterpP1llF16 | Operation::VInterpP1lvF16 | Operation::VInterpP2F16 | Operation::VInterpP2F32) || src_indexed || dst_indexed {
                 r.push(Reg::S(M0));
             }
         }
@@ -1971,48 +1972,12 @@ fn effects(
 
 /// Scalar ALU opcodes that set SCC (carry, overflow, comparison, or "result
 /// is not zero").
-fn writes_scc(encoding: gfx10::Encoding, name: &str) -> bool {
+fn writes_scc(encoding: gfx10::Encoding, opcode: Operation) -> bool {
     use gfx10::Encoding::*;
     match encoding {
         Sopc => true,
-        Sopk => name.starts_with("s_cmpk_") || name == "s_addk_i32",
-        _ => {
-            let stem = name.split('_').nth(1).unwrap_or("");
-            name.contains("saveexec")
-                || name.contains("wrexec")
-                || matches!(
-                    stem,
-                    "add"
-                        | "sub"
-                        | "addc"
-                        | "subb"
-                        | "min"
-                        | "max"
-                        | "and"
-                        | "or"
-                        | "xor"
-                        | "andn2"
-                        | "orn2"
-                        | "nand"
-                        | "nor"
-                        | "xnor"
-                        | "lshl"
-                        | "lshr"
-                        | "ashr"
-                        | "bfe"
-                        | "absdiff"
-                        | "lshl1"
-                        | "lshl2"
-                        | "lshl3"
-                        | "lshl4"
-                        | "not"
-                        | "wqm"
-                        | "bcnt0"
-                        | "bcnt1"
-                        | "quadmask"
-                        | "abs"
-                )
-        }
+        Sopk => matches!(opcode, Operation::SAddkI32 | Operation::SCmpkEqI32 | Operation::SCmpkEqU32 | Operation::SCmpkGeI32 | Operation::SCmpkGeU32 | Operation::SCmpkGtI32 | Operation::SCmpkGtU32 | Operation::SCmpkLeI32 | Operation::SCmpkLeU32 | Operation::SCmpkLgI32 | Operation::SCmpkLgU32 | Operation::SCmpkLtI32 | Operation::SCmpkLtU32),
+        _ => matches!(opcode, Operation::SAbsI32 | Operation::SAbsdiffI32 | Operation::SAddI32 | Operation::SAddU32 | Operation::SAddcU32 | Operation::SAndB32 | Operation::SAndB64 | Operation::SAndSaveexecB32 | Operation::SAndSaveexecB64 | Operation::SAndn1SaveexecB32 | Operation::SAndn1SaveexecB64 | Operation::SAndn1WrexecB32 | Operation::SAndn1WrexecB64 | Operation::SAndn2B32 | Operation::SAndn2B64 | Operation::SAndn2SaveexecB32 | Operation::SAndn2SaveexecB64 | Operation::SAndn2WrexecB32 | Operation::SAndn2WrexecB64 | Operation::SAshrI32 | Operation::SAshrI64 | Operation::SBcnt0I32B32 | Operation::SBcnt0I32B64 | Operation::SBcnt1I32B32 | Operation::SBcnt1I32B64 | Operation::SBfeI32 | Operation::SBfeI64 | Operation::SBfeU32 | Operation::SBfeU64 | Operation::SLshl1AddU32 | Operation::SLshl2AddU32 | Operation::SLshl3AddU32 | Operation::SLshl4AddU32 | Operation::SLshlB32 | Operation::SLshlB64 | Operation::SLshrB32 | Operation::SLshrB64 | Operation::SMaxI32 | Operation::SMaxU32 | Operation::SMinI32 | Operation::SMinU32 | Operation::SNandB32 | Operation::SNandB64 | Operation::SNandSaveexecB32 | Operation::SNandSaveexecB64 | Operation::SNorB32 | Operation::SNorB64 | Operation::SNorSaveexecB32 | Operation::SNorSaveexecB64 | Operation::SNotB32 | Operation::SNotB64 | Operation::SOrB32 | Operation::SOrB64 | Operation::SOrSaveexecB32 | Operation::SOrSaveexecB64 | Operation::SOrn1SaveexecB32 | Operation::SOrn1SaveexecB64 | Operation::SOrn2B32 | Operation::SOrn2B64 | Operation::SOrn2SaveexecB32 | Operation::SOrn2SaveexecB64 | Operation::SQuadmaskB32 | Operation::SQuadmaskB64 | Operation::SSubI32 | Operation::SSubU32 | Operation::SSubbU32 | Operation::SWqmB32 | Operation::SWqmB64 | Operation::SXnorB32 | Operation::SXnorB64 | Operation::SXnorSaveexecB32 | Operation::SXnorSaveexecB64 | Operation::SXorB32 | Operation::SXorB64 | Operation::SXorSaveexecB32 | Operation::SXorSaveexecB64),
     }
 }
 
