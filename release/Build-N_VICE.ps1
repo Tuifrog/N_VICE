@@ -7,7 +7,9 @@ if (Get-Process -Name N_VICE,Leonida,jaxe -ErrorAction SilentlyContinue) {
 }
 Push-Location -LiteralPath $Root
 try {
-    # Validate both production crates before copying a new executable.
+    # Validate timing policy/patch code as well as shader and GPU crates.
+    cargo test --locked --release --target x86_64-pc-windows-msvc -p jaxe-loader --lib frame_rate::tests
+    if ($LASTEXITCODE -ne 0) { throw "Simulation clock regression tests failed: $LASTEXITCODE" }
     cargo test --locked --release --target x86_64-pc-windows-msvc -p jaxe-shader --lib
     if ($LASTEXITCODE -ne 0) { throw "Shader regression tests failed: $LASTEXITCODE" }
     cargo test --locked --release --target x86_64-pc-windows-msvc -p jaxe-gpu --lib

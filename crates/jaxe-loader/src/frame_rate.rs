@@ -71,6 +71,28 @@ pub fn title_rate(interval_ms: f64, title_fps: Option<&str>) -> Option<u32> {
     }
 }
 
+/// Startup simulation policy. At the console's 30 Hz target, retain the
+/// original rate lookup and its native minimum timestep. Above 30 Hz the
+/// existing real-time patch remains necessary to avoid accelerated game
+/// time. With no explicit cap we cannot assume the title is running at 30.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimStep {
+    Native,
+    RealTime,
+}
+
+/// JAXE_SIM_STEP=title/real is an internal A/B diagnostic override.
+/// An absent or unknown override uses the actual requested startup cap.
+/// Generated frames do not count: the launcher supplies the game rate.
+pub fn simulation_policy(cap: Option<&str>, mode: Option<&str>) -> SimStep {
+    match mode.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("title") => SimStep::Native,
+        Some(v) if v.eq_ignore_ascii_case("real") => SimStep::RealTime,
+        _ if cap.and_then(|v| v.trim().parse::<u32>().ok()) == Some(30) => SimStep::Native,
+        _ => SimStep::RealTime,
+    }
+}
+
 /// The frame time the title derives from a rate, in microseconds, as its
 /// code computes it (single-precision division, truncated).
 pub fn title_frame_us(rate: u32) -> u32 {
@@ -227,6 +249,23 @@ pub unsafe fn apply(base: usize, size: usize, rate: u32, sites: &[Site]) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn physics_policy_keeps_native_30_hz_and_high_rate_workaround() {
+        use SimStep::*;
+        for cap in ["30"," 30 ","030"] {
+            assert_eq!(simulation_policy(Some(cap),None),Native);
+            assert_eq!(simulation_policy(Some(cap),Some("auto")),Native);
+            assert_eq!(simulation_policy(Some(cap),Some("real")),RealTime);
+        }
+        for cap in ["0","40","60","120","invalid",""] {
+            assert_eq!(simulation_policy(Some(cap),None),RealTime);
+            assert_eq!(simulation_policy(Some(cap),Some("title")),Native);
+        }
+        assert_eq!(simulation_policy(None,None),RealTime);
+        assert_eq!(simulation_policy(None,Some(" TITLE ")),Native);
+        assert_eq!(simulation_policy(Some("30"),Some("unrecognized")),Native);
+    }
 
     #[test]
     fn intervals_and_rates() {

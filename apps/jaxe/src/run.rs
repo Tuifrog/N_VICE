@@ -54,19 +54,44 @@ pub fn run(
     load_ultrawide_mod();
     jaxe_gpu_close_hook();
     jaxe_hle::settings::reset_test_thread();
-    // Game speed above 30 frames a second: the title's timers step at least 1/rate of its own frame-rate setting
-    // (30), so every faster frame still moved game time 33 ms (2x speed at 60). The read of that rate returns 1000
-    // ("no limit"): each step is the real time since the last frame (at most 1/15 s, the title's own cap), so game
-    // time follows the clock at any frame rate. `JAXE_SIM_STEP=title` leaves the title's.
+    // Preserve the console's own simulation timing at the 30 FPS target.
+    // Above 30 FPS, keep the established real-time workaround: it removes
+    // the original 33 ms minimum that otherwise accelerates game time.
+    // The policy concerns the actual game cap, not generated frames.
     #[cfg(windows)]
-    if std::env::var("JAXE_SIM_STEP").as_deref() != Ok("title") {
-        use jaxe_loader::frame_rate::{Kind, SITES, apply};
+    {
+        use jaxe_loader::frame_rate::{Kind, SITES, SimStep, apply, simulation_policy};
         let size = image.info().size_of_image as usize;
+        let cap = std::env::var("JAXE_FRAME_RATE").ok();
+        let mode = std::env::var("JAXE_SIM_STEP").ok();
+        let policy = simulation_policy(cap.as_deref(), mode.as_deref());
         let sim: Vec<_> = SITES.into_iter().filter(|s| s.kind == Kind::SimRate).collect();
-        // SAFETY: the image stays mapped and nothing of it has run yet.
-        let done = unsafe { apply(image.base(), size, 1000, &sim) };
-        println!("game speed     the timers' step follows real time at any frame rate ({:?})", done);
-        timers(image.base(), size);
+        // Native mode does not write any title code. Check the known bytes
+        // anyway, so unknown builds do not masquerade as verified originals.
+        let known = sim.iter().all(|s| {
+            s.at.checked_add(s.bytes.len()).is_some_and(|end| end <= size)
+                && unsafe {
+                    std::slice::from_raw_parts((image.base()+s.at) as *const u8,s.bytes.len())
+                } == s.bytes
+        });
+        match policy {
+            SimStep::Native => {
+                tracing::info!(?cap,?mode,?policy,known,patched=false,
+                    "N_VICE_PHYSICS_CLOCK");
+                println!("game speed     native title simulation step (no rate patch)");
+            }
+            SimStep::RealTime => {
+                // SAFETY: the image stays mapped and no title code has run.
+                let done = unsafe { apply(image.base(), size, 1000, &sim) };
+                tracing::info!(?cap,?mode,?policy,known,rate=1000,
+                    patched=done.iter().all(|p| *p==jaxe_loader::frame_rate::Patched::Done),
+                    "N_VICE_PHYSICS_CLOCK");
+                println!("game speed     real-time simulation step ({:?})",done);
+            }
+        }
+        // The existing opt-in timer recorder is available in either mode,
+        // but only for a build with the verified simulation site.
+        if known { timers(image.base(), size); }
     }
     // A size check (under 2 MB) the title asserts with int3 on bigger output sizes (crashed boot at
     // 1440p on Series X for one tester): the int3 becomes a nop, the title goes on.
@@ -571,7 +596,8 @@ fn timers(base: usize, size: usize) {
                 "jaxe: the title's timers at {} ms: frame_us {} limiter {} frames {}; timers (time ms, frames, step s, step ms): {}",
                 start.elapsed().as_millis(),
                 u32_at(FRAME_US),
-                u32_at(LIMITER_ON) & 0xff,
+                // SAFETY: the limiter is a byte inside the checked image.
+                unsafe { ((base + LIMITER_ON) as *const u8).read_volatile() },
                 0,
                 timers.join(" | ")
             );
