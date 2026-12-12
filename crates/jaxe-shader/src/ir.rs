@@ -149,8 +149,8 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
     }
     leaders.sort_unstable();
     leaders.dedup();
-    resolve_scalar_relative_moves(&mut list,&leaders,wave64,lanes,vgprs);
-    let parked = unspill(&mut list, &leaders, wave64, lanes, vgprs);
+    let relative_bounds=resolve_scalar_relative_moves(&mut list,&leaders,wave64,lanes,vgprs);
+    let parked = unspill(&mut list, &leaders, wave64, lanes, vgprs,&relative_bounds);
     let block_at = |offset: usize| {
         leaders
             .binary_search(&offset)
@@ -199,7 +199,7 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
                 Flow::Stop => Exit::End,
             };
         }
-        if let Some((mut reads, writes)) = effects(&machine, &fields, name, lanes, vgprs)? {
+        if let Some((mut reads, writes)) = effects_with_relative(&machine, &fields, name, lanes, vgprs,&relative_bounds)? {
             // Lanes disabled in EXEC keep the old value.
             for w in writes.iter().filter(|w| matches!(w, Reg::V(_))) {
                 if !reads.contains(w) {
@@ -227,60 +227,135 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
     Ok(rename(blocks, wave64, vgprs))
 }
 
-/// Normalize a relative scalar move to an ordinary scalar copy only when
-/// M0 is proven constant on the current basic block. This happens before
-/// register renaming, resource tracing, and unspill, so all of those passes
-/// see the actual register dwords rather than an over-approximated array.
-/// Unknown values, special registers and invalid pair offsets remain
-/// explicit unsupported instructions. Never reuse a fact across a leader.
+/// M0 is either a known number or a set of bits which may be set.
+#[derive(Clone,Copy)]
+enum M0Fact { Unknown, Exact(u32), Bits(u32) }
+type RelativeBounds=std::collections::HashMap<usize,u32>;
+
+/// Resolve constant scalar-relative moves before SSA. A dynamic index is
+/// admitted only when a local proof (an AND with a constant) guarantees
+/// that every possible index remains in the ordinary SGPR bank and the
+/// 64-bit alignment rule holds. Facts never cross a basic-block leader.
 fn resolve_scalar_relative_moves(
     list:&mut [Instruction],leaders:&[usize],wave64:bool,lanes:u8,vgprs:u16,
-) {
-    let mut known:Option<u32>=None;
+)->RelativeBounds {
+    let mut bounds=RelativeBounds::new();
+    let mut fact=M0Fact::Unknown;
+    let constant=|op:&Operand|match *op {
+        Operand::Const(code)=>crate::resource::inline(code),
+        Operand::Literal(value)=>Some(value),
+        _=>None,
+    };
     for inst in list {
-        if leaders.binary_search(&inst.offset).is_ok(){known=None;}
+        if leaders.binary_search(&inst.offset).is_ok(){fact=M0Fact::Unknown;}
         if let Some(relative)=inst.operation().scalar_relative_move() {
-            if let (Some(m0),Fields::Sop{
-                dst:Some(Operand::Scalar{code:dst,..}),src,..})=(known,inst.fields(wave64))
+            let mut accepted=false;
+            if let Fields::Sop{dst:Some(Operand::Scalar{code:dst,..}),src,..}=inst.fields(wave64)
                 && let [Operand::Scalar{code:src,..}]=src.as_slice()
-                && let Some((src,dst))=relative.resolve(*src,dst,m0)
             {
-                let opcode=if relative.words==2 {4u16}else{3u16};
-                // SOP1 remains one dword. Keep the original byte offset,
-                // and use the normal MOV opcode/encoding for all analyses.
-                inst.opcode=opcode;
-                inst.words[0]=0xbe80_0000|(u32::from(dst)<<16)|(u32::from(opcode)<<8)|u32::from(src);
-            }else{
-                known=None;
+                match fact {
+                    M0Fact::Exact(m0)=>{
+                        if let Some((src,dst))=relative.resolve(*src,dst,m0) {
+                            let opcode=if relative.words==2 {4u16}else{3u16};
+                            inst.opcode=opcode;
+                            inst.words[0]=0xbe80_0000|(u32::from(dst)<<16)|(u32::from(opcode)<<8)|u32::from(src);
+                            accepted=true;
+                        }
+                    }
+                    M0Fact::Bits(mask)=>{
+                        // A bitwise subset cannot exceed this unsigned
+                        // maximum (also true for each split-index field).
+                        if relative.resolve(*src,dst,mask).is_some() {
+                            bounds.insert(inst.offset,mask);
+                            accepted=true;
+                        }
+                    }
+                    M0Fact::Unknown=>{}
+                }
             }
+            if !accepted {fact=M0Fact::Unknown;}
             continue;
         }
         let op=inst.operation();
-        if op==Operation::SMovB32 {
-            if let Fields::Sop{dst:Some(Operand::Scalar{code:M0,..}),src,..}=inst.fields(wave64) {
-                known=match src.as_slice() {
-                    [Operand::Const(code)]=>crate::resource::inline(*code),
-                    [Operand::Literal(value)]=>Some(*value),
-                    _=>None,
+        if let Fields::Sop{dst:Some(Operand::Scalar{code:M0,..}),src,imm}=inst.fields(wave64) {
+            if op==Operation::SMovB32 {
+                fact=match src.as_slice() {
+                    [Operand::Scalar{code:M0,..}]=>fact,
+                    [op]=>constant(op).map_or(M0Fact::Unknown,M0Fact::Exact),
+                    _=>M0Fact::Unknown,
                 };
                 continue;
             }
-        }
-        if op==Operation::SMovkI32 {
-            if let Fields::Sop{dst:Some(Operand::Scalar{code:M0,..}),imm:Some(value),..}=inst.fields(wave64) {
-                known=Some(i32::from(value as i16) as u32);
+            if op==Operation::SMovkI32 {
+                fact=imm.map_or(M0Fact::Unknown,|value|M0Fact::Exact(i32::from(value as i16) as u32));
+                continue;
+            }
+            if op==Operation::SAndB32 {
+                let operand_fact=|o:&Operand|match *o {
+                    Operand::Scalar{code:M0,..}=>fact,
+                    _=>constant(o).map_or(M0Fact::Unknown,M0Fact::Exact),
+                };
+                fact=match src.as_slice() {
+                    [a,b]=>match (operand_fact(a),operand_fact(b)) {
+                        (M0Fact::Exact(a),M0Fact::Exact(b))=>M0Fact::Exact(a&b),
+                        (M0Fact::Exact(a)|M0Fact::Bits(a),M0Fact::Exact(b)|M0Fact::Bits(b))=>M0Fact::Bits(a&b),
+                        (M0Fact::Exact(a)|M0Fact::Bits(a),_)|(_,M0Fact::Exact(a)|M0Fact::Bits(a))=>M0Fact::Bits(a),
+                        _=>M0Fact::Unknown,
+                    },
+                    _=>M0Fact::Unknown,
+                };
+                if matches!(fact,M0Fact::Bits(0)){fact=M0Fact::Exact(0);}
                 continue;
             }
         }
-        if known.is_some() {
-            // Any instruction with unknown effects or writing M0 kills
-            // the fact, including vector-to-scalar operations.
+        if !matches!(fact,M0Fact::Unknown) {
             let preserves=inst.name().is_some_and(|name|
                 effects(inst,&inst.fields(wave64),name,lanes,vgprs)
                     .is_ok_and(|effect|effect.is_none_or(|(_,writes)|!writes.contains(&Reg::S(M0)))));
-            if !preserves {known=None;}
+            if !preserves {fact=M0Fact::Unknown;}
         }
     }
+    bounds
+}
+
+/// Exact SSA operand groups for an admitted relative move. In order:
+/// source register candidates (ascending offsets, whole register pairs),
+/// M0, then old destination words not already read. The write list names
+/// every possible destination, once, in ascending offset order.
+/// The M0 boundary keeps source and destination groups distinguishable
+/// when the ranges overlap. Renaming preserves the register-list order.
+fn relative_effects(inst:&Instruction,fields:&Fields,mask:u32)->Option<Effects> {
+    let op=inst.operation().scalar_relative_move()?;
+    let Fields::Sop{dst:Some(Operand::Scalar{code:dst,..}),src,..}=fields else{return None;};
+    let [Operand::Scalar{code:src,..}]=src.as_slice() else{return None;};
+    op.resolve(*src,*dst,mask)?;
+    let (sm,dm)=op.index_masks(mask);
+    let candidates=|base:u8,bits:u32| {
+        (0..=bits).filter(move |&offset|offset&!bits==0)
+            .flat_map(move |offset|(0..op.words).map(move |word|Reg::S(base+offset as u8+word)))
+            .collect::<Vec<_>>()
+    };
+    let mut reads=candidates(*src,sm);
+    let writes=candidates(*dst,dm);
+    reads.push(Reg::S(M0));
+    if op.destination {
+        for &reg in &writes {
+            if !reads.contains(&reg){reads.push(reg);}
+        }
+    }
+    Some((reads,writes))
+}
+
+fn effects_with_relative(
+    inst:&Instruction,fields:&Fields,name:&'static str,lanes:u8,vgprs:u16,bounds:&RelativeBounds,
+)->Result<Option<Effects>,ShaderError>{
+    if let Some(&mask)=bounds.get(&inst.offset)
+        && inst.operation().scalar_relative_move().is_some()
+    {
+        return relative_effects(inst,fields,mask).map(Some).ok_or(
+            ShaderError::Unsupported{offset:inst.offset,what:"an invalid bounded scalar relative move"});
+    }
+    effects(inst,fields,name,lanes,vgprs)
 }
 
 /// Scalar registers the compiler parked in lanes of a VGPR, as scalar moves.
@@ -309,6 +384,7 @@ fn unspill(
     wave64: bool,
     lanes: u8,
     vgprs: u16,
+    relative_bounds:&RelativeBounds,
 ) -> Vec<(usize, u8, u8)> {
     /// `v_writelane_b32 vN, sX, K` / `v_readlane_b32 sX, vN, K`: (save, N, X, K).
     fn parked(inst: &gfx10::Instruction, fields: &Fields) -> Option<(bool, u8, u8, u32)> {
@@ -342,7 +418,7 @@ fn unspill(
         let Some(name) = inst.name() else { return Vec::new() };
         let fields = inst.fields(wave64);
         let park = parked(inst, &fields);
-        let Ok(effects) = effects(inst, &fields, name, lanes, vgprs) else {
+        let Ok(effects) = effects_with_relative(inst, &fields, name, lanes, vgprs,relative_bounds) else {
             return Vec::new();
         };
         let mut codes = Vec::new();
@@ -1736,6 +1812,11 @@ pub(crate) fn operand_reads(p: &Program, inst: &Inst) -> Vec<Reg> {
     if let Some(s) = crate::emit::sites::Synthetic::of(&inst.machine) {
         return s.operand_reads(lanes);
     }
+    // The original opcode alone cannot reconstruct the proven M0 range.
+    // The relative instruction's saved SSA operand groups are authoritative.
+    if inst.machine.operation().scalar_relative_move().is_some() {
+        return inst.reads.iter().map(|&(reg,_)|reg).collect();
+    }
     effects(&inst.machine, &inst.fields, inst.name(), lanes, p.vgprs)
         .ok()
         .flatten()
@@ -2146,6 +2227,46 @@ mod nte2_scalar_ssa_regression_tests {
         check(&[0xbefc_038b,movrel64,0xbf81_0000]); // odd pair index
         check(&[0xbefc_03ff,100,movrel,0xbf81_0000]); // outside SGPR bank
         check(&[0xbefc_038a,0xbf82_0000,movrel,0xbf81_0000]); // new block
+    }
+
+    #[test]
+    fn bounded_relative_scalar_moves_keep_exact_ssa_candidates() {
+        for (op,mask,src,dst,width,source_offsets,dest_offsets) in [
+            (0x2eu32,5u32,7u8,5u8,1u8,vec![0,1,4,5],vec![0]),
+            (0x2f,6,6,4,2,vec![0,2,4,6],vec![0]),
+            (0x30,5,7,5,1,vec![0],vec![0,1,4,5]),
+            (0x31,6,6,4,2,vec![0],vec![0,2,4,6]),
+            (0x49,(3<<16)|5,7,5,1,vec![0,1,4,5],vec![0,1,2,3]),
+        ] {
+            // s_and_b32 m0, s0, literal; then the relative move.
+            let words=[0x8000_0000|(0x0e<<23)|(u32::from(M0)<<16)|(255<<8),mask,
+                0xbe80_0000|(u32::from(dst)<<16)|(op<<8)|u32::from(src),0xbf81_0000];
+            let code:Vec<u8>=words.into_iter().flat_map(u32::to_le_bytes).collect();
+            let p=build(&code,false,16).expect("bounded relative move");
+            let i=p.blocks.iter().flat_map(|b|b.insts.iter()).find(|i|i.machine.offset==8).unwrap();
+            assert!(i.machine.operation().scalar_relative_move().is_some());
+            let source:Vec<_>=source_offsets.into_iter().flat_map(|o|
+                (0..width).map(move |h|Reg::S(src+o+h))).collect();
+            let dest:Vec<_>=dest_offsets.into_iter().flat_map(|o|
+                (0..width).map(move |h|Reg::S(dst+o+h))).collect();
+            let boundary=i.reads.iter().position(|r|r.0==Reg::S(M0)).unwrap();
+            assert_eq!(i.reads[..boundary].iter().map(|r|r.0).collect::<Vec<_>>(),source);
+            assert_eq!(i.writes.iter().map(|r|r.0).collect::<Vec<_>>(),dest);
+            assert_eq!(operand_reads(&p,i),i.reads.iter().map(|r|r.0).collect::<Vec<_>>());
+            assert!(i.write(Reg::Scc).is_none());
+            if i.machine.operation().scalar_relative_move().unwrap().destination {
+                assert!(dest.iter().all(|&r|i.read(r).is_some()));
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_relative_moves_refuse_unproved_ranges_and_alignment() {
+        for (mask,mov) in [(127,0xbe85_2e07),(7,0xbe84_2f06),(1<<26,0xbe85_3007)] {
+            let words=[0x877c_ff00u32,mask,mov,0xbf81_0000];
+            let code:Vec<u8>=words.into_iter().flat_map(u32::to_le_bytes).collect();
+            assert!(matches!(build(&code,false,16),Err(ShaderError::Unsupported{..})));
+        }
     }
 
     #[test]

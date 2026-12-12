@@ -443,9 +443,9 @@ mod logic_tests {
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub(crate) struct ScalarRelativeMove {
     pub(crate) words:u8,
-    source:bool,
-    destination:bool,
-    split:bool,
+    pub(crate) source:bool,
+    pub(crate) destination:bool,
+    pub(crate) split:bool,
 }
 
 impl Operation {
@@ -462,13 +462,20 @@ impl Operation {
     }
 }
 impl ScalarRelativeMove {
+    /// Masks of the possible offset bits for each operand. A non-indexed
+    /// operand has only offset zero. Use the same split fields at runtime.
+    pub(crate) fn index_masks(self,mask:u32)->(u32,u32) {
+        let source=if self.source {if self.split {mask&1023}else{mask}}else{0};
+        let destination=if self.destination {if self.split {(mask>>16)&1023}else{mask}}else{0};
+        (source,destination)
+    }
+
     /// Resolve a proven M0 value. Only ordinary SGPRs (s0..s105) are
     /// admitted here; special register aliases need separate semantics.
     /// The ISA requires an even M0 index for the 64-bit variants.
     pub(crate) fn resolve(self,src:u8,dst:u8,m0:u32)->Option<(u8,u8)> {
         if self.words==2 && m0&1!=0 {return None;}
-        let source_index=if self.source {if self.split {m0&1023}else{m0}}else{0};
-        let destination_index=if self.destination {if self.split {(m0>>16)&1023}else{m0}}else{0};
+        let (source_index,destination_index)=self.index_masks(m0);
         let source=u32::from(src).checked_add(source_index)?;
         let destination=u32::from(dst).checked_add(destination_index)?;
         let last=106-u32::from(self.words);

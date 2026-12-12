@@ -4,6 +4,9 @@ impl<'a> Lower<'a> {
             unreachable!()
         };
         let opcode = inst.machine.operation();
+        if opcode.scalar_relative_move().is_some() {
+            return self.scalar_relative(inst);
+        }
         let name = opcode.mnemonic().unwrap_or("");
         let scc = inst.write(Reg::Scc);
         let dst_code = match dst {
@@ -432,6 +435,78 @@ impl<'a> Lower<'a> {
                 }
             };
             self.vals.insert(scc, val);
+        }
+        Ok(())
+    }
+
+    /// Lower the exact finite register sets recorded by SSA for a
+    /// bounded relative move. Read both source words before publishing
+    /// any writes, even if the destination aliases the source.
+    fn scalar_relative(&mut self,inst:&Inst)->Result<(),Why> {
+        let op=inst.machine.operation().scalar_relative_move().ok_or("a relative scalar opcode")?;
+        let Fields::Sop{dst:Some(Operand::Scalar{code:dst,..}),src,..}=&inst.fields else{
+            return Err("a relative scalar destination");
+        };
+        let [Operand::Scalar{code:src,..}]=src.as_slice() else{return Err("a relative scalar source");};
+        let width=usize::from(op.words);
+        let boundary=inst.reads.iter().position(|r|r.0==Reg::S(crate::ir::M0))
+            .ok_or("a relative scalar move without M0")?;
+        let sources=&inst.reads[..boundary];
+        if sources.is_empty()||sources.len()%width!=0||inst.writes.is_empty()||inst.writes.len()%width!=0 {
+            return Err("a malformed scalar relative SSA range");
+        }
+        // A host-layout ballot cannot be treated as the guest's raw
+        // register number. Leave symbolic masks to their established path.
+        if inst.writes.iter().any(|&(_,v)|self.is_mask(Some(v))||self.x.st.highs.contains_key(&v))
+            || (self.mask_data!=MaskData::Console && inst.reads.iter().any(|&(_,v)|
+                self.is_mask(Some(v))||self.x.st.highs.contains_key(&v))) {
+            return Err("a symbolic mask in a relative scalar move");
+        }
+        let m0=self.i32_of(inst.reads[boundary].1)?;
+        let c=self.cur;
+        let zero=self.s.m.i32(0);
+        let (si,di)=if op.split {
+            let mask=self.s.m.i32(1023);
+            let shift=self.s.m.i32(16);
+            let si=self.s.m.bin(c,Bin::And,m0,mask);
+            let hi=self.s.m.bin(c,Bin::LShr,m0,shift);
+            let di=self.s.m.bin(c,Bin::And,hi,mask);
+            (si,di)
+        } else {(if op.source {m0}else{zero},if op.destination {m0}else{zero})};
+        let mut result=[zero;2];
+        for (n,pair) in sources.chunks_exact(width).enumerate() {
+            let Reg::S(base)=pair[0].0 else{return Err("a non-scalar relative source");};
+            let offset=base.checked_sub(*src).ok_or("a relative scalar source below base")?;
+            let selected=if n==0 {None}else{
+                let k=self.s.m.i32(u32::from(offset));
+                Some(self.s.m.cmp(c,pred::EQ,si,k))
+            };
+            for (h,&(reg,value)) in pair.iter().enumerate() {
+                if reg!=Reg::S(base+h as u8){return Err("a broken relative scalar source pair");}
+                let x=self.i32_of(value)?;
+                result[h]=if let Some(selected)=selected {
+                    self.s.m.select(c,selected,x,result[h])
+                }else{x};
+            }
+        }
+        // Publish only after the full source pair is selected. A dynamic
+        // destination preserves all other candidate words.
+        for pair in inst.writes.chunks_exact(width) {
+            let Reg::S(base)=pair[0].0 else{return Err("a non-scalar relative destination");};
+            let offset=base.checked_sub(*dst).ok_or("a relative scalar destination below base")?;
+            let selected=if op.destination {
+                let k=self.s.m.i32(u32::from(offset));
+                Some(self.s.m.cmp(c,pred::EQ,di,k))
+            }else{None};
+            for (h,&(reg,value)) in pair.iter().enumerate() {
+                if reg!=Reg::S(base+h as u8){return Err("a broken relative scalar destination pair");}
+                let x=if let Some(selected)=selected {
+                    let old=inst.read(reg).ok_or("an unread relative scalar destination")?;
+                    let old=self.i32_of(old)?;
+                    self.s.m.select(c,selected,result[h],old)
+                }else{result[h]};
+                self.set(Some(value),Val::I32(x));
+            }
         }
         Ok(())
     }
