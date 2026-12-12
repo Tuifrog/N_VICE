@@ -981,6 +981,67 @@ mod nte2_scalar_production_tests {
     }
 
     #[test]
+    fn precision_conversion_preserves_rounding_and_special_values() {
+        // Exact binary32 inputs for zero, half subnormal/normal boundaries,
+        // midpoint ties, overflow, infinity and NaN payload.
+        for (x,rne,rtz) in [
+            (0,0,0),(0x80000000,0x8000,0x8000),
+            (0x33000000,0,0),(0x33000001,1,0),
+            (0x33800000,1,1),(0x387fc000,0x3ff,0x3ff),
+            (0x38800000,0x400,0x400),(0x3f800000,0x3c00,0x3c00),
+            (0x3f801000,0x3c00,0x3c00),(0x3f803000,0x3c02,0x3c01),
+            (0x477fe000,0x7bff,0x7bff),(0x477ff000,0x7c00,0x7bff),
+            (0x7f800000,0x7c00,0x7c00),(0xff800000,0xfc00,0xfc00),
+            (0x7f800001,0x7e00,0x7e00),
+        ] {
+            assert_eq!(narrow_f32_word(&mut Cpu,x,false),rne,"{x:#x}");
+            assert_eq!(narrow_f32_word(&mut Cpu,x,true),rtz,"{x:#x}");
+        }
+        // Compare to the host's independent IEEE binary64 -> binary32 cast.
+        // NaN payloads are governed by the guest policy, not the host cast.
+        let mut seed=0x6a09e667f3bcc909u64;
+        for exp in 0..=2047u64 {
+            for sign in [0,1u64<<63] {
+                for mant in [0,1,(1u64<<51)-1,1u64<<51,(1u64<<52)-1] {
+                    let x=sign|(exp<<52)|mant;
+                    let got=narrow_f64_words(&mut Cpu,x as u32,(x>>32)as u32);
+                    let val=f64::from_bits(x);
+                    if val.is_nan() {assert_eq!(got&0x7fc00000,0x7fc00000);}
+                    else {assert_eq!(got,(val as f32).to_bits(),"{x:#x}");}
+                }
+            }
+        }
+        for _ in 0..65536 {
+            seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let x=f64::from_bits(seed);
+            if !x.is_nan() {
+                assert_eq!(narrow_f64_words(&mut Cpu,seed as u32,(seed>>32)as u32),(x as f32).to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn lane_permutation_and_indexed_write_reference() {
+        for lane in 0..64u32 {
+            for nibble in 0..16u32 {
+                let selectors=nibble*0x11111111;
+                for cross in [false,true] {
+                    let expected=((lane&!15)^(if cross {16}else{0}))|nibble;
+                    assert_eq!(permute_lane_index(&mut Cpu,lane,selectors,selectors,cross),expected);
+                }
+            }
+            let lo=0x76543210;let hi=0xfedcba98;
+            for cross in [false,true] {
+                let expected=lane^(if cross {16}else{0});
+                assert_eq!(permute_lane_index(&mut Cpu,lane,lo,hi,cross),expected);
+            }
+            for target in 0..64 {
+                assert_eq!(indexed_word(&mut Cpu,lane,target,123,456),if lane==target {123}else{456});
+            }
+        }
+    }
+
+    #[test]
     fn operations_outside_word_local_recipe() {
         for name in ["s_addc_u32","s_cselect_b32","s_mov_b64","s_and_saveexec_b64","s_barrier","v_add_u32"] {
             assert!(Scalar32Op::decode(Operation::from_mnemonic(name)).is_none());

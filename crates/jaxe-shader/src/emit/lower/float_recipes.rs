@@ -517,3 +517,176 @@ mod nte2_half_float_tests {
         assert!(half_float_recipe(Operation::VPkFmacF16).is_none());
     }
 }
+
+
+// Precision conversion recipes operate on integer encodings; the host's
+// native floating-point conversions cannot replace the guest rounding rules.
+fn narrow_f32_word<E:Scalar32Emitter>(e:&mut E,x:E::Word,rtz:bool)->E::Word {
+        let (k13, k16, k31) = (e.word(13), e.word(16), e.word(31));
+        let t = e.bin(Bin::LShr, x, k16);
+        let m = e.word(0x8000);
+        let sign = e.bin(Bin::And, t, m);
+        let m = e.word(0x7FFF_FFFF);
+        let a = e.bin(Bin::And, x, m);
+        // Normal halves: the exponent rebased, the mantissa rounded.
+        let bias = e.word(0x3800_0000);
+        let rebased = e.bin(Bin::Sub, a, bias);
+        let normal = if rtz {
+            e.bin(Bin::LShr, rebased, k13)
+        } else {
+            let one = e.word(1);
+            let lsb = e.bin(Bin::LShr, rebased, k13);
+            let lsb = e.bin(Bin::And, lsb, one);
+            let half = e.word(0xFFF);
+            let up = e.bin(Bin::Add, rebased, half);
+            let up = e.bin(Bin::Add, up, lsb);
+            e.bin(Bin::LShr, up, k13)
+        };
+        let (inf, big) = (e.word(0x7C00), e.word(if rtz { 0x7BFF } else { 0x7C00 }));
+        let over = e.cmp(pred::IUGE, normal, inf);
+        let normal = e.select(over, big, normal);
+        let infinity = e.word(0x7F80_0000);
+        let is_inf = e.cmp(pred::EQ, a, infinity);
+        let normal = e.select(is_inf, inf, normal);
+        // Denormal halves: the mantissa shifted into units of 2^-24.
+        let k23 = e.word(23);
+        let e = e.bin(Bin::LShr, a, k23);
+        let k126 = e.word(126);
+        let s = e.bin(Bin::Sub, k126, e);
+        let far = e.cmp(pred::IUGT, s, k31);
+        let s = e.select(far, k31, s);
+        let one=e.word(1);
+        let too_small=e.cmp(pred::IULT,s,one);
+        let s=e.select(too_small,one,s);
+        let (frac, hidden, zero) = (e.word(0x7F_FFFF), e.word(0x80_0000), e.word(0));
+        let mant = e.bin(Bin::And, a, frac);
+        let mant = e.bin(Bin::Or, mant, hidden);
+        let f32_denormal = e.cmp(pred::EQ, e, zero);
+        let mant = e.select(f32_denormal, zero, mant);
+        let q = e.bin(Bin::LShr, mant, s);
+        let den = if rtz {
+            q
+        } else {
+            let one = e.word(1);
+            let s1 = e.bin(Bin::Sub, s, one);
+            let half = e.bin(Bin::LShr, mant, s1);
+            let half = e.bin(Bin::And, half, one);
+            let below = e.bin(Bin::Shl, one, s1);
+            let below = e.bin(Bin::Sub, below, one);
+            let rest = e.bin(Bin::And, mant, below);
+            let rest = e.cmp(pred::NE, rest, zero);
+            let rest = e.condition_word(rest);
+            let lsb = e.bin(Bin::And, q, one);
+            let tie = e.bin(Bin::Or, rest, lsb);
+            let up = e.bin(Bin::And, half, tie);
+            e.bin(Bin::Add, q, up)
+        };
+        let min_normal = e.word(0x3880_0000);
+        let small = e.cmp(pred::IULT, a, min_normal);
+        let r = e.select(small, den, normal);
+        let is_nan = e.cmp(pred::IUGT, a, infinity);
+        let payload = e.bin(Bin::LShr, a, k13);
+        let (low10, quiet) = (e.word(0x3FF), e.word(0x7E00));
+        let payload = e.bin(Bin::And, payload, low10);
+        let nan = e.bin(Bin::Or, payload, quiet);
+        let r = e.select(is_nan, nan, r);
+        e.bin(Bin::Or, r, sign)
+    }
+
+fn narrow_f64_words<E:Scalar32Emitter>(e:&mut E,lo:E::Word,hi:E::Word)->E::Word {
+        let k0 = e.word(0);
+        let k1 = e.word(1);
+        let sign_mask = e.word(0x8000_0000);
+        let sign = e.bin(Bin::And, hi, sign_mask);
+
+        let k20 = e.word(20);
+        let k7ff = e.word(0x7FF);
+        let exp64 = e.bin(Bin::LShr, hi, k20);
+        let exp64 = e.bin(Bin::And, exp64, k7ff);
+
+        let frac_mask = e.word(0x000F_FFFF);
+        let frac_hi = e.bin(Bin::And, hi, frac_mask);
+        let frac_any = e.bin(Bin::Or, frac_hi, lo);
+        let frac_nz = e.cmp(pred::NE, frac_any, k0);
+
+        let k3 = e.word(3);
+        let k29 = e.word(29);
+        let m23_hi = e.bin(Bin::Shl, frac_hi, k3);
+        let m23_lo = e.bin(Bin::LShr, lo, k29);
+        let m23 = e.bin(Bin::Or, m23_hi, m23_lo);
+
+        let rem_mask = e.word(0x1FFF_FFFF);
+        let rem = e.bin(Bin::And, lo, rem_mask);
+        let half_rem = e.word(0x1000_0000);
+        let gt_half = e.cmp(pred::IUGT, rem, half_rem);
+        let eq_half = e.cmp(pred::EQ, rem, half_rem);
+        let m23_odd_bit = e.bin(Bin::And, m23, k1);
+        let m23_odd = e.cmp(pred::NE, m23_odd_bit, k0);
+        let tie_up = e.and_condition(eq_half, m23_odd);
+        let norm_round = e.or_condition(gt_half, tie_up);
+        let norm_inc = e.select(norm_round, k1, k0);
+
+        // Normal range: exp64 in [897, 1150] -> exp32 in [1, 254].
+        let k896 = e.word(896);
+        let k23 = e.word(23);
+        let exp32 = e.bin(Bin::Sub, exp64, k896);
+        let exp32_sh = e.bin(Bin::Shl, exp32, k23);
+        let norm_body = e.bin(Bin::Add, exp32_sh, m23);
+        let norm_body = e.bin(Bin::Add, norm_body, norm_inc);
+        let norm_res = e.bin(Bin::Or, sign, norm_body);
+
+        // Subnormal range: exp64 in [874, 896] -> shift in [1, 23].
+        let k897 = e.word(897);
+        let k32 = e.word(32);
+        let k31 = e.word(31);
+        let imp = e.word(0x0080_0000);
+        let sig24 = e.bin(Bin::Or, imp, m23);
+        let raw_shift = e.bin(Bin::Sub, k897, exp64);
+        // Clamp shift to [1, 23] so shifts never produce poison outside the subnormal branch.
+        let lt1 = e.cmp(pred::IULT, raw_shift, k1);
+        let shift = e.select(lt1, k1, raw_shift);
+        let gt23 = e.cmp(pred::IUGT, shift, k23);
+        let shift = e.select(gt23, k23, shift);
+        let sub_m = e.bin(Bin::LShr, sig24, shift);
+        let inv_shift = e.bin(Bin::Sub, k32, shift);
+        let lost = e.bin(Bin::Shl, sig24, inv_shift);
+        let round_bit = e.bin(Bin::LShr, lost, k31);
+        let round_on = e.cmp(pred::NE, round_bit, k0);
+        let low31 = e.word(0x7FFF_FFFF);
+        let lost_lo = e.bin(Bin::And, lost, low31);
+        let sticky = e.bin(Bin::Or, lost_lo, rem);
+        let sticky_on = e.cmp(pred::NE, sticky, k0);
+        let sub_odd_bit = e.bin(Bin::And, sub_m, k1);
+        let sub_odd = e.cmp(pred::NE, sub_odd_bit, k0);
+        let sub_tie = e.or_condition(sticky_on, sub_odd);
+        let sub_round = e.and_condition(round_on, sub_tie);
+        let sub_inc = e.select(sub_round, k1, k0);
+        let sub_body = e.bin(Bin::Add, sub_m, sub_inc);
+        let sub_res = e.bin(Bin::Or, sign, sub_body);
+
+        // Underflow range: exp64 < 874. Only exp64 == 873 with non-zero fraction rounds up to min subnormal (1).
+        let k873 = e.word(873);
+        let eq873 = e.cmp(pred::EQ, exp64, k873);
+        let round_min = e.and_condition(eq873, frac_nz);
+        let min_bit = e.select(round_min, k1, k0);
+        let under_res = e.bin(Bin::Or, sign, min_bit);
+
+        // Overflow / Inf / NaN: exp64 >= 1151.
+        let is_exp_all = e.cmp(pred::EQ, exp64, k7ff);
+        let is_nan = e.and_condition(is_exp_all, frac_nz);
+        let inf_bits = e.word(0x7F80_0000);
+        let qnan_bits = e.word(0x7FC0_0000);
+        let nan_body = e.bin(Bin::Or, qnan_bits, m23);
+        let over_body = e.select(is_nan, nan_body, inf_bits);
+        let over_res = e.bin(Bin::Or, sign, over_body);
+
+        // Select final result by exponent range.
+        let k874 = e.word(874);
+        let k1151 = e.word(1151);
+        let is_under = e.cmp(pred::IULT, exp64, k874);
+        let is_sub = e.cmp(pred::IULT, exp64, k897);
+        let is_over = e.cmp(pred::IUGE, exp64, k1151);
+        let r = e.select(is_over, over_res, norm_res);
+        let r = e.select(is_sub, sub_res, r);
+        e.select(is_under, under_res, r)
+    }

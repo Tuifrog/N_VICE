@@ -384,3 +384,28 @@ fn lane_prefix_word<E:Scalar32Emitter>(e:&mut E,lane:E::Word,high:bool)->E::Word
     let full=e.cmp(pred::IUGE,below,k32);
     e.select(full,ones,mask)
 }
+
+
+/// Compute the source lane selected by one of sixteen packed nibbles.
+/// Exchange stays within the same 32-lane half. A row crossing is exactly
+/// bit 4 toggled after clearing the low nibble.
+fn permute_lane_index<E:Scalar32Emitter>(e:&mut E,lane:E::Word,lo:E::Word,hi:E::Word,cross:bool)->E::Word {
+    let k15=e.word(15);let k8=e.word(8);let k7=e.word(7);
+    let k2=e.word(2);let keep=e.word(!15u32);
+    let low=e.bin(Bin::And,lane,k15);
+    let high=e.cmp(pred::IUGE,low,k8);
+    let word=e.select(high,hi,lo);
+    let n=e.bin(Bin::And,low,k7);
+    let sh=e.bin(Bin::Shl,n,k2);
+    let pick=e.bin(Bin::LShr,word,sh);
+    let pick=e.bin(Bin::And,pick,k15);
+    let row=e.bin(Bin::And,lane,keep);
+    let row=if cross {let k16=e.word(16);e.bin(Bin::Xor,row,k16)}else{row};
+    e.bin(Bin::Or,row,pick)
+}
+
+/// Preserve a destination except at the indexed register or lane.
+fn indexed_word<E:Scalar32Emitter>(e:&mut E,index:E::Word,target:E::Word,new:E::Word,old:E::Word)->E::Word {
+    let selected=e.cmp(pred::EQ,index,target);
+    e.select(selected,new,old)
+}

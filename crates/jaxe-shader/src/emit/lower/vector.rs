@@ -304,8 +304,7 @@ impl<'a> Lower<'a> {
                         };
                         let x = self.i32_of(x)?;
                         let kk = self.s.m.i32(u32::from(k));
-                        let is = self.s.m.cmp(c, pred::EQ, m0, kk);
-                        r = self.s.m.select(c, is, x, r);
+                        r=indexed_word(&mut Scalar32Dxil {module:&mut self.s.m,block:c},m0,kk,x,r);
                     }
                     r
                 } else {
@@ -323,8 +322,7 @@ impl<'a> Lower<'a> {
                         None => self.s.m.i32(0),
                     };
                     let kk = self.s.m.i32(u32::from(k));
-                    let is = self.s.m.cmp(c, pred::EQ, m0, kk);
-                    let x = self.s.m.select(c, is, value, old);
+                    let x=indexed_word(&mut Scalar32Dxil {module:&mut self.s.m,block:c},m0,kk,value,old);
                     self.write_placed(inst, Reg::V(dreg + k), x, guard);
                 }
                 Ok(())
@@ -446,26 +444,7 @@ impl<'a> Lower<'a> {
                 let (s1, s2) = (s(self, 1)?, s(self, 2)?);
                 let i32t = self.s.t.i32;
                 let lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
-                let [k15, k8, k7, k2, k16, not31, not15] =
-                    [15, 8, 7, 2, 16, !31, !15].map(|x| self.s.m.i32(x));
-                let low = self.s.m.bin(c, Bin::And, lane, k15);
-                // nibble `low` of the 64-bit selector: src1 holds lanes 0-7
-                let hi_word = self.s.m.cmp(c, pred::IUGE, low, k8);
-                let word = self.s.m.select(c, hi_word, s2, s1);
-                let n = self.s.m.bin(c, Bin::And, low, k7);
-                let sh = self.s.m.bin(c, Bin::Shl, n, k2);
-                let pick = self.s.m.bin(c, Bin::LShr, word, sh);
-                let pick = self.s.m.bin(c, Bin::And, pick, k15);
-                let row = if opcode == Operation::VPermlanex16B32 {
-                    // the other row of this half
-                    let half = self.s.m.bin(c, Bin::And, lane, not31);
-                    let other = self.s.m.bin(c, Bin::And, lane, k16);
-                    let other = self.s.m.bin(c, Bin::Xor, other, k16);
-                    self.s.m.bin(c, Bin::Or, half, other)
-                } else {
-                    self.s.m.bin(c, Bin::And, lane, not15)
-                };
-                let from = self.s.m.bin(c, Bin::Or, row, pick);
+                let from=permute_lane_index(&mut Scalar32Dxil {module:&mut self.s.m,block:c},lane,s1,s2,opcode==Operation::VPermlanex16B32);
                 let r = self.read_lane(x, from);
                 int(self, r)
             }
@@ -765,8 +744,7 @@ impl<'a> Lower<'a> {
                     return Err("a lane write in a half-wave");
                 }
                 let me = self.console_lane();
-                let is = self.s.m.cmp(c, pred::EQ, me, lane);
-                let r = self.s.m.select(c, is, a, old);
+                let r=indexed_word(&mut Scalar32Dxil {module:&mut self.s.m,block:c},me,lane,a,old);
                 int(self, r)
             }
             Operation::VReadfirstlaneB32
