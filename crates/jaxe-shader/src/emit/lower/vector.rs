@@ -219,6 +219,14 @@ impl<'a> Lower<'a> {
         if let Some(op) = name.strip_prefix("v_pk_") {
             return self.packed16(inst, op, guard);
         }
+        if let Some(op)=Float32Op::decode(name) {
+            // Resolve sources and modifiers in their original order.
+            let a=f(self,0)?;
+            let b=if op.arity()>=2 {Some(f(self,1)?)}else{None};
+            let d=if op.arity()==3 {Some(f(self,2)?)}else{None};
+            let r=op.emit(&mut Float32Dxil {lower:self,inst},a,b,d);
+            return float(self,r);
+        }
         match name {
             "v_mad_u64_u32" => {
                 // a * b + c, c and the result 64 bits wide; the carry out
@@ -408,26 +416,6 @@ impl<'a> Lower<'a> {
                 let a = s(self, 0)?;
                 int(self, a)
             }
-            "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_mul_legacy_f32"
-            | "v_max_f32" | "v_min_f32" => {
-                let (a, bb) = (f(self, 0)?, f(self, 1)?);
-                let r = match name {
-                    "v_add_f32" => self.s.m.bin(c, Bin::Add, a, bb),
-                    "v_sub_f32" => self.s.m.bin(c, Bin::Sub, a, bb),
-                    "v_subrev_f32" => self.s.m.bin(c, Bin::Sub, bb, a),
-                    "v_mul_f32" => self.s.m.bin(c, Bin::Mul, a, bb),
-                    "v_mul_legacy_f32" => self.legacy_mul(inst, a, bb),
-                    "v_max_f32" => self.max_min(true, a, bb),
-                    _ => self.max_min(false, a, bb),
-                };
-                float(self, r)
-            }
-            "v_fma_f32" | "v_fmaak_f32" | "v_fmamk_f32" => {
-                // shortcut: DXIL has no fused f32 multiply-add; FMad lets the driver fuse.
-                let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let r = self.fmad(a, bb, cc);
-                float(self, r)
-            }
             "v_div_scale_f32" => {
                 // RDNA2 ISA: src0 = value to scale, src1 = denominator, src2 = numerator.
                 let (a, den, num) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
@@ -600,62 +588,6 @@ impl<'a> Lower<'a> {
                         let m = self.legacy_mul(inst, a, bb);
                         self.s.m.bin(c, Bin::Add, m, acc)
                     }
-                };
-                float(self, r)
-            }
-            "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
-                let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let m = if name == "v_mad_legacy_f32" {
-                    self.legacy_mul(inst, a, bb)
-                } else {
-                    self.s.m.bin(c, Bin::Mul, a, bb)
-                };
-                let r = self.s.m.bin(c, Bin::Add, m, cc);
-                float(self, r)
-            }
-            "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {
-                let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let r = match name {
-                    "v_max3_f32" => {
-                        let t = self.max_min(true, a, bb);
-                        self.max_min(true, t, cc)
-                    }
-                    "v_min3_f32" => {
-                        let t = self.max_min(false, a, bb);
-                        self.max_min(false, t, cc)
-                    }
-                    _ => self.med3(a, bb, cc),
-                };
-                float(self, r)
-            }
-            "v_rcp_f32" | "v_rcp_iflag_f32" => {
-                // shortcut: the hardware reciprocal is approximate (1 ULP); this divides.
-                let a = f(self, 0)?;
-                let one = self.s.m.f32(1.0f32.to_bits());
-                let r = self.s.m.bin(c, Bin::SDiv, one, a);
-                float(self, r)
-            }
-            "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
-            | "v_trunc_f32" | "v_floor_f32" | "v_ceil_f32" | "v_rndne_f32" | "v_sin_f32"
-            | "v_cos_f32" => {
-                let a = f(self, 0)?;
-                let op = match name {
-                    "v_rsq_f32" => 25,
-                    "v_sqrt_f32" => 24,
-                    "v_log_f32" => 23,
-                    "v_exp_f32" => 21,
-                    "v_fract_f32" => 22,
-                    "v_trunc_f32" => 29,
-                    "v_floor_f32" => 27,
-                    "v_ceil_f32" => 28,
-                    "v_rndne_f32" => 26,
-                    "v_sin_f32" => 13,
-                    _ => 12,
-                };
-                let r = match op {
-                    12 | 13 => self.trig_turns(a, op == 12),
-                    22 => self.fract(a, 1.0, f32::from_bits(0x3F7F_FFFF)),
-                    _ => self.unary(op, a),
                 };
                 float(self, r)
             }
@@ -1114,4 +1046,162 @@ impl<'a> Lower<'a> {
         }
     }
 
+}
+
+
+// NTE2 FP32 ALU recipes. The backend preserves existing DXIL intrinsics,
+// operand modifiers, signed zero, and non-fused MAD emission. Operations
+// depending on VCC, the destination accumulator, or mixed precision
+// still use their dedicated paths.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Float32Op {
+    Binary(Bin,bool), LegacyMul, Mad(bool), Fma,
+    MinMax(bool), Order3(u8), Reciprocal, Unary(u32), Fract, Trig(bool),
+}
+impl Float32Op {
+    fn decode(name:&str)->Option<Self> {
+        use Float32Op::*;
+        Some(match name {
+            "v_add_f32"=>Binary(Bin::Add,false),
+            "v_sub_f32"=>Binary(Bin::Sub,false),"v_subrev_f32"=>Binary(Bin::Sub,true),
+            "v_mul_f32"=>Binary(Bin::Mul,false),"v_mul_legacy_f32"=>LegacyMul,
+            "v_max_f32"=>MinMax(true),"v_min_f32"=>MinMax(false),
+            "v_fma_f32"|"v_fmaak_f32"|"v_fmamk_f32"=>Fma,
+            "v_mad_f32"|"v_madak_f32"|"v_madmk_f32"=>Mad(false),
+            "v_mad_legacy_f32"=>Mad(true),
+            "v_min3_f32"=>Order3(0),"v_max3_f32"=>Order3(1),"v_med3_f32"=>Order3(2),
+            "v_rcp_f32"|"v_rcp_iflag_f32"=>Reciprocal,
+            "v_rsq_f32"=>Unary(25),"v_sqrt_f32"=>Unary(24),
+            "v_log_f32"=>Unary(23),"v_exp_f32"=>Unary(21),
+            "v_trunc_f32"=>Unary(29),"v_floor_f32"=>Unary(27),"v_ceil_f32"=>Unary(28),
+            "v_rndne_f32"=>Unary(26),"v_fract_f32"=>Fract,
+            "v_sin_f32"=>Trig(false),"v_cos_f32"=>Trig(true),
+            _=>return None,
+        })
+    }
+    fn arity(self)->usize {
+        match self {
+            Self::Binary(..)|Self::LegacyMul|Self::MinMax(_)=>2,
+            Self::Mad(_)|Self::Fma|Self::Order3(_)=>3,
+            _=>1,
+        }
+    }
+    fn emit<E:Float32Emitter>(self,e:&mut E,a:E::Float,b:Option<E::Float>,d:Option<E::Float>)->E::Float {
+        use Float32Op::*;
+        let b=||b.expect("binary FP32 operand");
+        let d=||d.expect("ternary FP32 operand");
+        match self {
+            Binary(op,reverse)=>if reverse {e.bin(op,b(),a)}else{e.bin(op,a,b())},
+            LegacyMul=>e.legacy_mul(a,b()),
+            Mad(legacy)=>{
+                let m=if legacy {e.legacy_mul(a,b())}else{e.bin(Bin::Mul,a,b())};
+                e.bin(Bin::Add,m,d())
+            }
+            Fma=>e.fma(a,b(),d()),
+            MinMax(max)=>e.minmax(max,a,b()),
+            Order3(0)=>{let t=e.minmax(false,a,b());e.minmax(false,t,d())}
+            Order3(1)=>{let t=e.minmax(true,a,b());e.minmax(true,t,d())}
+            Order3(_)=>e.median(a,b(),d()),
+            Reciprocal=>{let one=e.constant(1.0);e.bin(Bin::SDiv,one,a)}
+            Unary(op)=>e.unary(op,a),
+            Fract=>e.fract(a),
+            Trig(cosine)=>e.trig(a,cosine),
+        }
+    }
+}
+
+trait Float32Emitter {
+    type Float:Copy;
+    fn constant(&mut self,x:f32)->Self::Float;
+    fn bin(&mut self,op:Bin,a:Self::Float,b:Self::Float)->Self::Float;
+    fn legacy_mul(&mut self,a:Self::Float,b:Self::Float)->Self::Float;
+    fn fma(&mut self,a:Self::Float,b:Self::Float,d:Self::Float)->Self::Float;
+    fn minmax(&mut self,max:bool,a:Self::Float,b:Self::Float)->Self::Float;
+    fn median(&mut self,a:Self::Float,b:Self::Float,d:Self::Float)->Self::Float;
+    fn unary(&mut self,op:u32,a:Self::Float)->Self::Float;
+    fn fract(&mut self,a:Self::Float)->Self::Float;
+    fn trig(&mut self,a:Self::Float,cosine:bool)->Self::Float;
+}
+
+struct Float32Dxil<'m,'p,'i> {lower:&'m mut Lower<'p>,inst:&'i Inst}
+impl Float32Emitter for Float32Dxil<'_,'_,'_> {
+    type Float=V;
+    fn constant(&mut self,x:f32)->V {self.lower.s.m.f32(x.to_bits())}
+    fn bin(&mut self,op:Bin,a:V,b:V)->V {self.lower.s.m.bin(self.lower.cur,op,a,b)}
+    fn legacy_mul(&mut self,a:V,b:V)->V {self.lower.legacy_mul(self.inst,a,b)}
+    fn fma(&mut self,a:V,b:V,d:V)->V {self.lower.fmad(a,b,d)}
+    fn minmax(&mut self,max:bool,a:V,b:V)->V {self.lower.max_min(max,a,b)}
+    fn median(&mut self,a:V,b:V,d:V)->V {self.lower.med3(a,b,d)}
+    fn unary(&mut self,op:u32,a:V)->V {self.lower.unary(op,a)}
+    fn fract(&mut self,a:V)->V {self.lower.fract(a,1.0,f32::from_bits(0x3F7F_FFFF))}
+    fn trig(&mut self,a:V,cosine:bool)->V {self.lower.trig_turns(a,cosine)}
+}
+
+#[cfg(test)]
+mod nte2_float32_recipe_tests {
+    use super::*;
+    // Record actual recipe operations, rather than pretending CPU libm is
+    // a bit-exact model of RDNA or DXIL transcendental instructions.
+    #[derive(Debug,PartialEq,Eq)]
+    enum Call {
+        Constant(u32),Bin(Bin,u32,u32),Legacy(u32,u32),Fma(u32,u32,u32),
+        MinMax(bool,u32,u32),Median(u32,u32,u32),Unary(u32,u32),Fract(u32),Trig(bool,u32),
+    }
+    #[derive(Default)]
+    struct Trace(Vec<Call>);
+    impl Trace {
+        fn record(&mut self,c:Call)->u32 {self.0.push(c);100+self.0.len() as u32}
+    }
+    impl Float32Emitter for Trace {
+        type Float=u32;
+        fn constant(&mut self,x:f32)->u32 {self.record(Call::Constant(x.to_bits()))}
+        fn bin(&mut self,op:Bin,a:u32,b:u32)->u32 {self.record(Call::Bin(op,a,b))}
+        fn legacy_mul(&mut self,a:u32,b:u32)->u32 {self.record(Call::Legacy(a,b))}
+        fn fma(&mut self,a:u32,b:u32,d:u32)->u32 {self.record(Call::Fma(a,b,d))}
+        fn minmax(&mut self,max:bool,a:u32,b:u32)->u32 {self.record(Call::MinMax(max,a,b))}
+        fn median(&mut self,a:u32,b:u32,d:u32)->u32 {self.record(Call::Median(a,b,d))}
+        fn unary(&mut self,op:u32,a:u32)->u32 {self.record(Call::Unary(op,a))}
+        fn fract(&mut self,a:u32)->u32 {self.record(Call::Fract(a))}
+        fn trig(&mut self,a:u32,cosine:bool)->u32 {self.record(Call::Trig(cosine,a))}
+    }
+    #[test]
+    fn fp32_emission_order_and_intrinsic_selection() {
+        use Call::*;
+        let cases:Vec<(&str,usize,Vec<Call>)>=vec![
+            ("v_add_f32",2,vec![Bin(super::Bin::Add,1,2)]),
+            ("v_sub_f32",2,vec![Bin(super::Bin::Sub,1,2)]),
+            ("v_subrev_f32",2,vec![Bin(super::Bin::Sub,2,1)]),
+            ("v_mul_f32",2,vec![Bin(super::Bin::Mul,1,2)]),
+            ("v_mul_legacy_f32",2,vec![Legacy(1,2)]),
+            ("v_min_f32",2,vec![MinMax(false,1,2)]),("v_max_f32",2,vec![MinMax(true,1,2)]),
+            ("v_fma_f32",3,vec![Fma(1,2,3)]),("v_fmaak_f32",3,vec![Fma(1,2,3)]),
+            ("v_fmamk_f32",3,vec![Fma(1,2,3)]),
+            ("v_mad_f32",3,vec![Bin(super::Bin::Mul,1,2),Bin(super::Bin::Add,101,3)]),
+            ("v_madak_f32",3,vec![Bin(super::Bin::Mul,1,2),Bin(super::Bin::Add,101,3)]),
+            ("v_madmk_f32",3,vec![Bin(super::Bin::Mul,1,2),Bin(super::Bin::Add,101,3)]),
+            ("v_mad_legacy_f32",3,vec![Legacy(1,2),Bin(super::Bin::Add,101,3)]),
+            ("v_min3_f32",3,vec![MinMax(false,1,2),MinMax(false,101,3)]),
+            ("v_max3_f32",3,vec![MinMax(true,1,2),MinMax(true,101,3)]),
+            ("v_med3_f32",3,vec![Median(1,2,3)]),
+            ("v_rcp_f32",1,vec![Constant(1f32.to_bits()),Bin(super::Bin::SDiv,101,1)]),
+            ("v_rcp_iflag_f32",1,vec![Constant(1f32.to_bits()),Bin(super::Bin::SDiv,101,1)]),
+            ("v_rsq_f32",1,vec![Unary(25,1)]),("v_sqrt_f32",1,vec![Unary(24,1)]),
+            ("v_log_f32",1,vec![Unary(23,1)]),("v_exp_f32",1,vec![Unary(21,1)]),
+            ("v_trunc_f32",1,vec![Unary(29,1)]),("v_floor_f32",1,vec![Unary(27,1)]),
+            ("v_ceil_f32",1,vec![Unary(28,1)]),("v_rndne_f32",1,vec![Unary(26,1)]),
+            ("v_fract_f32",1,vec![Fract(1)]),("v_sin_f32",1,vec![Trig(false,1)]),
+            ("v_cos_f32",1,vec![Trig(true,1)]),
+        ];
+        for (name,arity,want) in cases {
+            let op=Float32Op::decode(name).unwrap();
+            assert_eq!(op.arity(),arity,"{name}");
+            let mut trace=Trace::default();
+            let result=op.emit(&mut trace,1,(arity>=2).then_some(2),(arity==3).then_some(3));
+            assert_eq!(result,100+want.len() as u32);
+            assert_eq!(trace.0,want,"{name}");
+        }
+        for name in ["v_div_fixup_f32","v_fmac_f32","v_add_f16","v_cvt_i32_f32","v_cmp_eq_f32"] {
+            assert!(Float32Op::decode(name).is_none());
+        }
+    }
 }
