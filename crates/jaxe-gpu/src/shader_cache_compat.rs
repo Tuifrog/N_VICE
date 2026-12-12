@@ -102,8 +102,10 @@ const LOWER_PARTS: &[(&str, bool, &str)] = &[
     ("dispatch", true, include_str!("../../jaxe-shader/src/emit/lower/dispatch.rs")),
     ("scalar", true, include_str!("../../jaxe-shader/src/emit/lower/scalar.rs")),
     ("resources", true, include_str!("../../jaxe-shader/src/emit/lower/resources.rs")),
+    ("float_recipes", false, include_str!("../../jaxe-shader/src/emit/lower/float_recipes.rs")),
     ("vector", true, include_str!("../../jaxe-shader/src/emit/lower/vector.rs")),
     ("numeric_formats", true, include_str!("../../jaxe-shader/src/emit/lower/numeric_formats.rs")),
+    ("integer_recipes", false, include_str!("../../jaxe-shader/src/emit/lower/integer_recipes.rs")),
     ("integer_compare", true, include_str!("../../jaxe-shader/src/emit/lower/integer_compare.rs")),
     ("interpolation", true, include_str!("../../jaxe-shader/src/emit/lower/interpolation.rs")),
     ("images", true, include_str!("../../jaxe-shader/src/emit/lower/images.rs")),
@@ -197,7 +199,20 @@ mod tests {
 
     #[test]
     fn nte2_production_lower_has_new_identity() {
-        assert!(lower_manifest_matches());
+        assert!(lower_manifest_matches(), "lower.rs includes and cache manifest must match in order");
+        let identity = &lower_identity().1;
+        for &(name, _, source) in LOWER_PARTS {
+            if matches!(name, "float_recipes" | "integer_recipes") {
+                assert!(identity.contains(&format!("{name}:{}:", source.len())));
+                assert!(identity.contains(source));
+            }
+        }
+        for source in [
+            include_str!("../../jaxe-shader/src/gfx10/operation.rs"),
+            include_str!("../../jaxe-shader/src/gfx10/semantics.rs"),
+        ] {
+            assert!(jaxe_shader::sources().contains(&source), "typed decoder source missing from cache key");
+        }
         assert!(reconstruct_lower().is_none(), "production rewrite is not a mechanical split");
         assert!(!lower_identity().0);
         assert!(lower_identity().1.starts_with("N_VICE_NTE2_LOWER_CHANGED:"));
