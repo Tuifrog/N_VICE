@@ -1,8 +1,9 @@
 impl<'a> Lower<'a> {
     fn integer(&mut self, inst: &Inst, name: &'static str) -> Result<V, Why> {
+        let opcode = inst.machine.operation();
         let c = self.cur;
         let s = |l: &mut Self, k| l.src(inst, k);
-        if let Some((op,reverse))=vector32_recipe(name) {
+        if let Some((op,reverse))=vector32_recipe(opcode) {
             // Resolve in original operand order, including SDWA/DPP handling.
             // Reverse only the already-resolved words for REV opcodes.
             let a=s(self,0)?;
@@ -16,32 +17,32 @@ impl<'a> Lower<'a> {
             let k31 = l.s.m.i32(31);
             l.s.m.bin(c, Bin::And, x, k31)
         };
-        Ok(match name {
-            "v_lshl_add_u32" | "v_lshl_or_b32" | "v_add_lshl_u32" | "v_and_or_b32"
-            | "v_or3_b32" | "v_xad_u32" | "v_add3_u32" | "v_xor3_b32" => {
+        Ok(match opcode {
+            Operation::VLshlAddU32 | Operation::VLshlOrB32 | Operation::VAddLshlU32 | Operation::VAndOrB32
+            | Operation::VOr3B32 | Operation::VXadU32 | Operation::VAdd3U32 | Operation::VXor3B32 => {
                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                match name {
-                    "v_lshl_add_u32" | "v_lshl_or_b32" => {
+                match opcode {
+                    Operation::VLshlAddU32 | Operation::VLshlOrB32 => {
                         let b = m31(self, b);
                         let t = self.s.m.bin(c, Bin::Shl, a, b);
-                        let op = if name == "v_lshl_add_u32" {
+                        let op = if opcode == Operation::VLshlAddU32 {
                             Bin::Add
                         } else {
                             Bin::Or
                         };
                         self.s.m.bin(c, op, t, d)
                     }
-                    "v_add_lshl_u32" => {
+                    Operation::VAddLshlU32 => {
                         let t = self.s.m.bin(c, Bin::Add, a, b);
                         let d = m31(self, d);
                         self.s.m.bin(c, Bin::Shl, t, d)
                     }
                     _ => {
-                        let (o1, o2) = match name {
-                            "v_and_or_b32" => (Bin::And, Bin::Or),
-                            "v_or3_b32" => (Bin::Or, Bin::Or),
-                            "v_xad_u32" => (Bin::Xor, Bin::Add),
-                            "v_add3_u32" => (Bin::Add, Bin::Add),
+                        let (o1, o2) = match opcode {
+                            Operation::VAndOrB32 => (Bin::And, Bin::Or),
+                            Operation::VOr3B32 => (Bin::Or, Bin::Or),
+                            Operation::VXadU32 => (Bin::Xor, Bin::Add),
+                            Operation::VAdd3U32 => (Bin::Add, Bin::Add),
                             _ => (Bin::Xor, Bin::Xor),
                         };
                         let t = self.s.m.bin(c, o1, a, b);
@@ -49,11 +50,11 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
-            "v_mul_u32_u24" | "v_mul_i32_i24" => {
+            Operation::VMulU32U24 | Operation::VMulI32I24 => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
                 let (sh, op) = (
                     k(self, 8),
-                    if name == "v_mul_i32_i24" {
+                    if opcode == Operation::VMulI32I24 {
                         Bin::AShr
                     } else {
                         Bin::LShr
@@ -65,12 +66,12 @@ impl<'a> Lower<'a> {
                 let b = self.s.m.bin(c, op, b, sh);
                 self.s.m.bin(c, Bin::Mul, a, b)
             }
-            "v_bfe_u32" | "v_bfe_i32" => {
+            Operation::VBfeU32 | Operation::VBfeI32 => {
                 let (a, off, w) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
                 let w = m31(self, w);
-                self.bfe(a, off, w, name == "v_bfe_i32")
+                self.bfe(a, off, w, opcode == Operation::VBfeI32)
             }
-            "v_bfi_b32" => {
+            Operation::VBfiB32 => {
                 let (m, a, b) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
                 let ones = k(self, u32::MAX);
                 let nm = self.s.m.bin(c, Bin::Xor, m, ones);
@@ -78,14 +79,14 @@ impl<'a> Lower<'a> {
                 let y = self.s.m.bin(c, Bin::And, nm, b);
                 self.s.m.bin(c, Bin::Or, x, y)
             }
-            "v_mul_hi_u32" | "v_mul_hi_i32" => {
+            Operation::VMulHiU32 | Operation::VMulHiI32 => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
-                self.mul_hi(a, b, name == "v_mul_hi_i32")
+                self.mul_hi(a, b, opcode == Operation::VMulHiI32)
             }
-            "v_alignbit_b32" | "v_alignbyte_b32" => {
+            Operation::VAlignbitB32 | Operation::VAlignbyteB32 => {
                 // The low dword of {a, b} >> shift.
                 let (a, b, sh) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let sh = if name == "v_alignbyte_b32" {
+                let sh = if opcode == Operation::VAlignbyteB32 {
                     let three = k(self, 3);
                     let t = self.s.m.bin(c, Bin::And, sh, three);
                     let k3 = k(self, 3);
@@ -103,23 +104,23 @@ impl<'a> Lower<'a> {
                 let hi = self.s.m.select(c, none, zero, hi);
                 self.s.m.bin(c, Bin::Or, lo, hi)
             }
-            "v_bfrev_b32" => {
+            Operation::VBfrevB32 => {
                 let a = s(self, 0)?;
                 self.s
                     .op(c, "unary.i32", Attr::ReadNone, self.s.t.i32, 30, &[a])
             }
-            "v_bcnt_u32_b32" => {
+            Operation::VBcntU32B32 => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
                 let n = self
                     .s
                     .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, 31, &[a]);
                 self.s.m.bin(c, Bin::Add, n, b)
             }
-            "v_mad_u32_u24" | "v_mad_i32_i24" => {
+            Operation::VMadU32U24 | Operation::VMadI32I24 => {
                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
                 let (sh, op) = (
                     k(self, 8),
-                    if name == "v_mad_i32_i24" {
+                    if opcode == Operation::VMadI32I24 {
                         Bin::AShr
                     } else {
                         Bin::LShr
@@ -132,8 +133,8 @@ impl<'a> Lower<'a> {
                 let m = self.s.m.bin(c, Bin::Mul, a, b);
                 self.s.m.bin(c, Bin::Add, m, d)
             }
-            "v_min3_i32" | "v_max3_i32" | "v_min3_u32" | "v_max3_u32" | "v_med3_i32"
-            | "v_med3_u32" => {
+            Operation::VMin3I32 | Operation::VMax3I32 | Operation::VMin3U32 | Operation::VMax3U32 | Operation::VMed3I32
+            | Operation::VMed3U32 => {
                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
                 let signed = name.ends_with("i32");
                 let (lt, gt) = if signed {
@@ -162,7 +163,7 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
-            "v_perm_b32" => {
+            Operation::VPermB32 => {
                 // Byte i of the result is byte S of {src0, src1} (src1 the
                 // low dword) for selector byte S below 8; 8-11 repeat the
                 // sign of bytes 1 and 3 of src1, then of src0; 12 is 0x00,
@@ -248,7 +249,7 @@ impl<'a> Lower<'a> {
                 }
                 r
             }
-            "v_bfm_b32" => {
+            Operation::VBfmB32 => {
                 // ((1 << src0[4:0]) - 1) << src1[4:0]
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
                 let one = k(self, 1);
@@ -257,7 +258,7 @@ impl<'a> Lower<'a> {
                 let m = self.s.m.bin(c, Bin::Sub, m, one);
                 self.s.m.bin(c, Bin::Shl, m, b)
             }
-            "v_cvt_pk_u8_f32" => {
+            Operation::VCvtPkU8F32 => {
                 // src0 rounded to nearest even and saturated to a byte, into
                 // byte src1[1:0] of src2.
                 let f = self.fsrc(inst, 0)?;
@@ -278,13 +279,13 @@ impl<'a> Lower<'a> {
                 let d = self.s.m.bin(c, Bin::And, d, hole);
                 self.s.m.bin(c, Bin::Or, d, x)
             }
-            "v_ffbl_b32" => {
+            Operation::VFfblB32 => {
                 // -1 for zero, as DXIL's first-bit-low.
                 let a = s(self, 0)?;
                 self.s
                     .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, 32, &[a])
             }
-            "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" => {
+            Operation::VMbcntLoU32B32 | Operation::VMbcntHiU32B32 => {
                 // Bits of the mask's low (high) half below this lane, plus src1:
                 // with an all-ones mask, the lane index.
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
@@ -312,7 +313,7 @@ impl<'a> Lower<'a> {
                     self.cross_lane(false)?;
                 }
                 let lane = self.console_lane();
-                let below = if name == "v_mbcnt_lo_u32_b32" {
+                let below = if opcode == Operation::VMbcntLoU32B32 {
                     lane
                 } else {
                     let (k32, z) = (k(self, 32), k(self, 0));
@@ -540,25 +541,25 @@ impl<'a> Lower<'a> {
 
 // Typed production VALU mapping. The existing vector write/EXEC path stays
 // outside the recipe; SCC is never requested for these instructions.
-fn vector32_recipe(name:&str)->Option<(Scalar32Op,bool)> {
+fn vector32_recipe(opcode:Operation)->Option<(Scalar32Op,bool)> {
     use Scalar32Op::*;
-    Some(match name {
-        "v_and_b32"=>(Logic(Bin::And,false,false),false),
-        "v_or_b32"=>(Logic(Bin::Or,false,false),false),
-        "v_xor_b32"=>(Logic(Bin::Xor,false,false),false),
-        "v_xnor_b32"=>(Logic(Bin::Xor,false,true),false),
-        "v_not_b32"=>(Not,false),
-        "v_add_nc_u32"=>(Add(false),false),
-        "v_sub_nc_u32"=>(Sub(false),false),
-        "v_subrev_nc_u32"=>(Sub(false),true),
-        "v_mul_lo_u32"=>(Mul,false),
-        "v_lshlrev_b32"=>(Shift(Bin::Shl),true),
-        "v_lshrrev_b32"=>(Shift(Bin::LShr),true),
-        "v_ashrrev_i32"=>(Shift(Bin::AShr),true),
-        "v_min_u32"=>(MinMax(pred::IULT),false),
-        "v_max_u32"=>(MinMax(pred::IUGT),false),
-        "v_min_i32"=>(MinMax(pred::SLT),false),
-        "v_max_i32"=>(MinMax(pred::SGT),false),
+    Some(match opcode {
+        Operation::VAndB32=>(Logic(Bin::And,false,false),false),
+        Operation::VOrB32=>(Logic(Bin::Or,false,false),false),
+        Operation::VXorB32=>(Logic(Bin::Xor,false,false),false),
+        Operation::VXnorB32=>(Logic(Bin::Xor,false,true),false),
+        Operation::VNotB32=>(Not,false),
+        Operation::VAddNcU32=>(Add(false),false),
+        Operation::VSubNcU32=>(Sub(false),false),
+        Operation::VSubrevNcU32=>(Sub(false),true),
+        Operation::VMulLoU32=>(Mul,false),
+        Operation::VLshlrevB32=>(Shift(Bin::Shl),true),
+        Operation::VLshrrevB32=>(Shift(Bin::LShr),true),
+        Operation::VAshrrevI32=>(Shift(Bin::AShr),true),
+        Operation::VMinU32=>(MinMax(pred::IULT),false),
+        Operation::VMaxU32=>(MinMax(pred::IUGT),false),
+        Operation::VMinI32=>(MinMax(pred::SLT),false),
+        Operation::VMaxI32=>(MinMax(pred::SGT),false),
         _=>return None,
     })
 }

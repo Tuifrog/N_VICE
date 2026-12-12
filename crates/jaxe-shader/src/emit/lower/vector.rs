@@ -207,7 +207,8 @@ impl<'a> Lower<'a> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
-        let name = inst.name();
+        let opcode = inst.machine.operation();
+        let name = opcode.mnemonic().unwrap_or("");
         let c = self.cur;
         let f = |l: &mut Self, k| l.fsrc(inst, k);
         let s = |l: &mut Self, k| l.src(inst, k);
@@ -219,8 +220,8 @@ impl<'a> Lower<'a> {
         if let Some(op) = name.strip_prefix("v_pk_") {
             return self.packed16(inst, op, guard);
         }
-        match name {
-            "v_mad_u64_u32" => {
+        match opcode {
+            Operation::VMadU64U32 => {
                 // a * b + c, c and the result 64 bits wide; the carry out
                 // of the sum is this lane's bit of the mask it names.
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
@@ -250,16 +251,16 @@ impl<'a> Lower<'a> {
                 }
                 Ok(())
             }
-            "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64" => {
+            Operation::VLshlrevB64 | Operation::VLshrrevB64 | Operation::VAshrrevI64 => {
                 let n = s(self, 0)?;
                 let x = self.src64(inst, 1)?;
                 let i64t = self.s.m.int(64);
                 let k63 = self.s.m.i32(63);
                 let n = self.s.m.bin(c, Bin::And, n, k63);
                 let n = self.s.m.cast(c, Cast::ZExt, n, i64t);
-                let op = match name {
-                    "v_lshlrev_b64" => Bin::Shl,
-                    "v_lshrrev_b64" => Bin::LShr,
+                let op = match opcode {
+                    Operation::VLshlrevB64 => Bin::Shl,
+                    Operation::VLshrrevB64 => Bin::LShr,
                     _ => Bin::AShr,
                 };
                 let r = self.s.m.bin(c, op, x, n);
@@ -271,7 +272,7 @@ impl<'a> Lower<'a> {
                 self.write(inst, Reg::V(reg + 1), hi, guard);
                 Ok(())
             }
-            "v_cubeid_f32" | "v_cubesc_f32" | "v_cubetc_f32" | "v_cubema_f32" => {
+            Operation::VCubeidF32 | Operation::VCubescF32 | Operation::VCubetcF32 | Operation::VCubemaF32 => {
                 // Cube-map face coordinates (AMD's ISA): the major axis is z
                 // when |z| >= |x| and |z| >= |y|, else y when |y| >= |x|,
                 // else x.
@@ -291,8 +292,8 @@ impl<'a> Lower<'a> {
                     let t = l.s.m.select(c, ymaj, yv, xv);
                     l.s.m.select(c, zmaj, zv, t)
                 };
-                let r = match name {
-                    "v_cubeid_f32" => {
+                let r = match opcode {
+                    Operation::VCubeidF32 => {
                         let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
                         let (nz, ny, nx) = (neg(self, z), neg(self, y), neg(self, x));
                         let (f5, f4, f3, f2, f1, f0) = (
@@ -308,14 +309,14 @@ impl<'a> Lower<'a> {
                         let xf = self.s.m.select(c, nx, f1, f0);
                         pick(self, zf, yf, xf)
                     }
-                    "v_cubesc_f32" => {
+                    Operation::VCubescF32 => {
                         let (nz, nx) = (neg(self, z), neg(self, x));
                         let (mx, mz) = (minus(self, x), minus(self, z));
                         let zf = self.s.m.select(c, nz, mx, x);
                         let xf = self.s.m.select(c, nx, z, mz);
                         pick(self, zf, x, xf)
                     }
-                    "v_cubetc_f32" => {
+                    Operation::VCubetcF32 => {
                         let ny = neg(self, y);
                         let (my, mz) = (minus(self, y), minus(self, z));
                         let yf = self.s.m.select(c, ny, mz, z);
@@ -329,7 +330,7 @@ impl<'a> Lower<'a> {
                 };
                 float(self, r)
             }
-            "v_movrels_b32" | "v_movreld_b32" | "v_movrelsd_b32" => {
+            Operation::VMovrelsB32 | Operation::VMovreldB32 | Operation::VMovrelsdB32 => {
                 // M0 indexes the source (movrels), the destination (movreld)
                 // or both, from the encoded register up to the program's
                 // VGPR count (the registers the instruction reads or writes).
@@ -341,7 +342,7 @@ impl<'a> Lower<'a> {
                 else {
                     return Err("an M0-relative move");
                 };
-                let indexed_src = name != "v_movreld_b32";
+                let indexed_src = opcode != Operation::VMovreldB32;
                 let value = if indexed_src {
                     let mut r = self.s.m.i32(0);
                     for k in 0..=255u8.saturating_sub(sreg) {
@@ -357,7 +358,7 @@ impl<'a> Lower<'a> {
                 } else {
                     s(self, 0)?
                 };
-                if name == "v_movrels_b32" {
+                if opcode == Operation::VMovrelsB32 {
                     return int(self, value);
                 }
                 for k in 0..=255u8.saturating_sub(dreg) {
@@ -375,7 +376,7 @@ impl<'a> Lower<'a> {
                 }
                 Ok(())
             }
-            "v_swap_b32" => {
+            Operation::VSwapB32 => {
                 let (
                     Some(&Operand::Vector { reg: sreg, .. }),
                     Some(Operand::Vector { reg: dreg, .. }),
@@ -391,16 +392,16 @@ impl<'a> Lower<'a> {
                 }
                 Ok(())
             }
-            "v_ffbh_u32" | "v_ffbh_i32" => {
+            Operation::VFfbhU32 | Operation::VFfbhI32 => {
                 // Counted from the top bit, -1 when none (DXIL's too).
                 let a = s(self, 0)?;
-                let op = if name == "v_ffbh_u32" { 33 } else { 34 };
+                let op = if opcode == Operation::VFfbhU32 { 33 } else { 34 };
                 let r = self
                     .s
                     .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, op, &[a]);
                 int(self, r)
             }
-            "v_mov_b32" => {
+            Operation::VMovB32 => {
                 if v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 {
                     let a = f(self, 0)?;
                     return float(self, a);
@@ -408,27 +409,27 @@ impl<'a> Lower<'a> {
                 let a = s(self, 0)?;
                 int(self, a)
             }
-            "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_mul_legacy_f32"
-            | "v_max_f32" | "v_min_f32" => {
+            Operation::VAddF32 | Operation::VSubF32 | Operation::VSubrevF32 | Operation::VMulF32 | Operation::VMulLegacyF32
+            | Operation::VMaxF32 | Operation::VMinF32 => {
                 let (a, bb) = (f(self, 0)?, f(self, 1)?);
-                let r = match name {
-                    "v_add_f32" => self.s.m.bin(c, Bin::Add, a, bb),
-                    "v_sub_f32" => self.s.m.bin(c, Bin::Sub, a, bb),
-                    "v_subrev_f32" => self.s.m.bin(c, Bin::Sub, bb, a),
-                    "v_mul_f32" => self.s.m.bin(c, Bin::Mul, a, bb),
-                    "v_mul_legacy_f32" => self.legacy_mul(inst, a, bb),
-                    "v_max_f32" => self.max_min(true, a, bb),
+                let r = match opcode {
+                    Operation::VAddF32 => self.s.m.bin(c, Bin::Add, a, bb),
+                    Operation::VSubF32 => self.s.m.bin(c, Bin::Sub, a, bb),
+                    Operation::VSubrevF32 => self.s.m.bin(c, Bin::Sub, bb, a),
+                    Operation::VMulF32 => self.s.m.bin(c, Bin::Mul, a, bb),
+                    Operation::VMulLegacyF32 => self.legacy_mul(inst, a, bb),
+                    Operation::VMaxF32 => self.max_min(true, a, bb),
                     _ => self.max_min(false, a, bb),
                 };
                 float(self, r)
             }
-            "v_fma_f32" | "v_fmaak_f32" | "v_fmamk_f32" => {
+            Operation::VFmaF32 | Operation::VFmaakF32 | Operation::VFmamkF32 => {
                 // shortcut: DXIL has no fused f32 multiply-add; FMad lets the driver fuse.
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                 let r = self.fmad(a, bb, cc);
                 float(self, r)
             }
-            "v_div_scale_f32" => {
+            Operation::VDivScaleF32 => {
                 // RDNA2 ISA: src0 = value to scale, src1 = denominator, src2 = numerator.
                 let (a, den, num) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                 let (ai, ni, di) = (self.as_int(a), self.as_int(num), self.as_int(den));
@@ -508,7 +509,7 @@ impl<'a> Lower<'a> {
                 }
                 Ok(())
             }
-            "v_div_fmas_f32" => {
+            Operation::VDivFmasF32 => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                 let m = inst
                     .read(Reg::S(crate::ir::VCC))
@@ -527,7 +528,7 @@ impl<'a> Lower<'a> {
                 let r = self.s.m.select(c, vcc, scaled, tmp);
                 float(self, r)
             }
-            "v_div_fixup_f32" => {
+            Operation::VDivFixupF32 => {
                 let (q, den, num) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                 let (qi, di, ni) = (self.as_int(q), self.as_int(den), self.as_int(num));
                 let (ksign, kabs, kinf) = (
@@ -577,7 +578,7 @@ impl<'a> Lower<'a> {
                 let rf = self.as_float(r);
                 float(self, rf)
             }
-            "v_fmac_f32" | "v_mac_f32" | "v_mac_legacy_f32" => {
+            Operation::VFmacF32 | Operation::VMacF32 | Operation::VMacLegacyF32 => {
                 let (a, bb) = (f(self, 0)?, f(self, 1)?);
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("an accumulator");
@@ -590,9 +591,9 @@ impl<'a> Lower<'a> {
                         self.as_float(x)
                     }
                 };
-                let r = match name {
-                    "v_fmac_f32" => self.fmad(a, bb, acc),
-                    "v_mac_f32" => {
+                let r = match opcode {
+                    Operation::VFmacF32 => self.fmad(a, bb, acc),
+                    Operation::VMacF32 => {
                         let m = self.s.m.bin(c, Bin::Mul, a, bb);
                         self.s.m.bin(c, Bin::Add, m, acc)
                     }
@@ -603,9 +604,9 @@ impl<'a> Lower<'a> {
                 };
                 float(self, r)
             }
-            "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
+            Operation::VMadF32 | Operation::VMadakF32 | Operation::VMadmkF32 | Operation::VMadLegacyF32 => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let m = if name == "v_mad_legacy_f32" {
+                let m = if opcode == Operation::VMadLegacyF32 {
                     self.legacy_mul(inst, a, bb)
                 } else {
                     self.s.m.bin(c, Bin::Mul, a, bb)
@@ -613,14 +614,14 @@ impl<'a> Lower<'a> {
                 let r = self.s.m.bin(c, Bin::Add, m, cc);
                 float(self, r)
             }
-            "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {
+            Operation::VMax3F32 | Operation::VMin3F32 | Operation::VMed3F32 => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let r = match name {
-                    "v_max3_f32" => {
+                let r = match opcode {
+                    Operation::VMax3F32 => {
                         let t = self.max_min(true, a, bb);
                         self.max_min(true, t, cc)
                     }
-                    "v_min3_f32" => {
+                    Operation::VMin3F32 => {
                         let t = self.max_min(false, a, bb);
                         self.max_min(false, t, cc)
                     }
@@ -628,28 +629,28 @@ impl<'a> Lower<'a> {
                 };
                 float(self, r)
             }
-            "v_rcp_f32" | "v_rcp_iflag_f32" => {
+            Operation::VRcpF32 | Operation::VRcpIflagF32 => {
                 // shortcut: the hardware reciprocal is approximate (1 ULP); this divides.
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
                 let r = self.s.m.bin(c, Bin::SDiv, one, a);
                 float(self, r)
             }
-            "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
-            | "v_trunc_f32" | "v_floor_f32" | "v_ceil_f32" | "v_rndne_f32" | "v_sin_f32"
-            | "v_cos_f32" => {
+            Operation::VRsqF32 | Operation::VSqrtF32 | Operation::VLogF32 | Operation::VExpF32 | Operation::VFractF32
+            | Operation::VTruncF32 | Operation::VFloorF32 | Operation::VCeilF32 | Operation::VRndneF32 | Operation::VSinF32
+            | Operation::VCosF32 => {
                 let a = f(self, 0)?;
-                let op = match name {
-                    "v_rsq_f32" => 25,
-                    "v_sqrt_f32" => 24,
-                    "v_log_f32" => 23,
-                    "v_exp_f32" => 21,
-                    "v_fract_f32" => 22,
-                    "v_trunc_f32" => 29,
-                    "v_floor_f32" => 27,
-                    "v_ceil_f32" => 28,
-                    "v_rndne_f32" => 26,
-                    "v_sin_f32" => 13,
+                let op = match opcode {
+                    Operation::VRsqF32 => 25,
+                    Operation::VSqrtF32 => 24,
+                    Operation::VLogF32 => 23,
+                    Operation::VExpF32 => 21,
+                    Operation::VFractF32 => 22,
+                    Operation::VTruncF32 => 29,
+                    Operation::VFloorF32 => 27,
+                    Operation::VCeilF32 => 28,
+                    Operation::VRndneF32 => 26,
+                    Operation::VSinF32 => 13,
                     _ => 12,
                 };
                 let r = match op {
@@ -659,18 +660,18 @@ impl<'a> Lower<'a> {
                 };
                 float(self, r)
             }
-            "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" => {
+            Operation::VCvtI32F32 | Operation::VCvtU32F32 | Operation::VCvtFlrI32F32 | Operation::VCvtRpiI32F32 => {
                 let mut a = f(self, 0)?;
-                if name == "v_cvt_rpi_i32_f32" {
+                if opcode == Operation::VCvtRpiI32F32 {
                     let h = self.s.m.f32(0.5f32.to_bits());
                     a = self.s.m.bin(c, Bin::Add, a, h);
                 }
-                if name != "v_cvt_i32_f32" && name != "v_cvt_u32_f32" {
+                if opcode != Operation::VCvtI32F32 && opcode != Operation::VCvtU32F32 {
                     a = self.unary(27, a);
                 }
                 // D3D's conversions saturate and give 0 for NaN, as the
                 // hardware does (checked on the RX 6700 XT and WARP).
-                let op = if name == "v_cvt_u32_f32" {
+                let op = if opcode == Operation::VCvtU32F32 {
                     Cast::FpToUi
                 } else {
                     Cast::FpToSi
@@ -678,7 +679,7 @@ impl<'a> Lower<'a> {
                 let r = self.s.m.cast(c, op, a, self.s.t.i32);
                 int(self, r)
             }
-            "v_permlane16_b32" | "v_permlanex16_b32" => {
+            Operation::VPermlane16B32 | Operation::VPermlanex16B32 => {
                 // Each lane reads src0 of a lane of its own 32-lane half,
                 // picked by nibble (lane & 15) of {src2, src1}: within its
                 // own row of 16 (`v_permlane16`) or the other row of its
@@ -703,7 +704,7 @@ impl<'a> Lower<'a> {
                 let sh = self.s.m.bin(c, Bin::Shl, n, k2);
                 let pick = self.s.m.bin(c, Bin::LShr, word, sh);
                 let pick = self.s.m.bin(c, Bin::And, pick, k15);
-                let row = if name == "v_permlanex16_b32" {
+                let row = if opcode == Operation::VPermlanex16B32 {
                     // the other row of this half
                     let half = self.s.m.bin(c, Bin::And, lane, not31);
                     let other = self.s.m.bin(c, Bin::And, lane, k16);
@@ -716,14 +717,14 @@ impl<'a> Lower<'a> {
                 let r = self.read_lane(x, from);
                 int(self, r)
             }
-            "v_cvt_f32_f64" => {
+            Operation::VCvtF32F64 => {
                 let (lo, hi) = self.f64_pair(inst, 0)?;
                 let bits = self.f64_to_f32_bits(lo, hi);
                 let r = self.as_float(bits);
                 float(self, r)
             }
-            "v_cvt_f32_i32" | "v_cvt_f32_u32" | "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1"
-            | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" => {
+            Operation::VCvtF32I32 | Operation::VCvtF32U32 | Operation::VCvtF32Ubyte0 | Operation::VCvtF32Ubyte1
+            | Operation::VCvtF32Ubyte2 | Operation::VCvtF32Ubyte3 => {
                 let mut a = s(self, 0)?;
                 if let Some(n) = name.strip_prefix("v_cvt_f32_ubyte") {
                     let sh = self.s.m.i32(8 * u32::from(n.as_bytes()[0] - b'0'));
@@ -731,7 +732,7 @@ impl<'a> Lower<'a> {
                     a = self.s.m.bin(c, Bin::LShr, a, sh);
                     a = self.s.m.bin(c, Bin::And, a, ff);
                 }
-                let op = if name == "v_cvt_f32_i32" {
+                let op = if opcode == Operation::VCvtF32I32 {
                     Cast::SiToFp
                 } else {
                     Cast::UiToFp
@@ -739,7 +740,7 @@ impl<'a> Lower<'a> {
                 let r = self.s.m.cast(c, op, a, self.s.t.f32);
                 float(self, r)
             }
-            "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
+            Operation::VFmaMixF32 | Operation::VFmaMixloF16 | Operation::VFmaMixhiF16 => {
                 // Each source is f32, or with op_sel_hi the low (op_sel: high)
                 // f16 half; neg_hi is the absolute value here.
                 let mut xs = Vec::new();
@@ -769,7 +770,7 @@ impl<'a> Lower<'a> {
                     xs.push(x);
                 }
                 let mut r = self.fmad(xs[0], xs[1], xs[2]);
-                if name == "v_fma_mix_f32" {
+                if opcode == Operation::VFmaMixF32 {
                     return float(self, r);
                 }
                 if v.clamp {
@@ -786,7 +787,7 @@ impl<'a> Lower<'a> {
                     _ => self.s.m.i32(0),
                 };
                 let h = self.f16_narrow(r);
-                let (keep, h) = if name == "v_fma_mixhi_f16" {
+                let (keep, h) = if opcode == Operation::VFmaMixhiF16 {
                     let k16 = self.s.m.i32(16);
                     (0xFFFF, self.s.m.bin(c, Bin::Shl, h, k16))
                 } else {
@@ -798,7 +799,7 @@ impl<'a> Lower<'a> {
                 self.write(inst, Reg::V(reg), x, guard);
                 Ok(())
             }
-            "v_cvt_pkrtz_f16_f32" => {
+            Operation::VCvtPkrtzF16F32 => {
                 let (a, bb) = (f(self, 0)?, f(self, 1)?);
                 // (toward zero whatever MODE says)
                 let lo = self.f16_bits(a, true);
@@ -808,7 +809,7 @@ impl<'a> Lower<'a> {
                 let r = self.s.m.bin(c, Bin::Or, lo, hi);
                 int(self, r)
             }
-            "v_cvt_f16_f32" if v.opsel == 0 => {
+            Operation::VCvtF16F32 if v.opsel == 0 => {
                 // Rounded as MODE says (nearest even by default) into the low half
                 // ([`Self::f16_narrow`]).
                 let a = f(self, 0)?;
@@ -819,7 +820,7 @@ impl<'a> Lower<'a> {
                 let r = self.low_half(inst, reg, r);
                 int(self, r)
             }
-            "v_pack_b32_f16" => {
+            Operation::VPackB32F16 => {
                 // Two f16 sources (op_sel: their high halves; abs and neg on
                 // the sign bit) into the low and high half.
                 let mut halves = Vec::new();
@@ -844,14 +845,14 @@ impl<'a> Lower<'a> {
                 let r = self.s.m.bin(c, Bin::Or, halves[0], hi);
                 int(self, r)
             }
-            "v_cvt_f32_f16" if v.opsel == 0 => {
+            Operation::VCvtF32F16 if v.opsel == 0 => {
                 let a = s(self, 0)?;
                 let r = self
                     .s
                     .op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[a]);
                 float(self, r)
             }
-            "v_cndmask_b32" => {
+            Operation::VCndmaskB32 => {
                 let mask = match v.src.get(2) {
                     Some(&Operand::Scalar { code, .. }) => inst.read(Reg::S(code)),
                     _ => None,
@@ -906,8 +907,8 @@ impl<'a> Lower<'a> {
                 let r = self.s.m.select(c, cond, bb, a);
                 int(self, r)
             }
-            "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" | "v_add_co_ci_u32"
-            | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32" => {
+            Operation::VAddCoU32 | Operation::VSubCoU32 | Operation::VSubrevCoU32 | Operation::VAddCoCiU32
+            | Operation::VSubCoCiU32 | Operation::VSubrevCoCiU32 => {
                 // The carry (borrow) out is a lane mask: this lane's bit.
                 let (mut a, mut bb) = (s(self, 0)?, s(self, 1)?);
                 if name.contains("subrev") {
@@ -939,7 +940,7 @@ impl<'a> Lower<'a> {
                 }
                 Ok(())
             }
-            "v_readlane_b32" => {
+            Operation::VReadlaneB32 => {
                 let (a, lane) = (s(self, 0)?, s(self, 1)?);
                 // A computed lane in a pixel or vertex program is a host lane
                 // (from a mask or `v_mbcnt`); a constant one is the console's.
@@ -991,7 +992,7 @@ impl<'a> Lower<'a> {
                 let r = self.read_lane(a, lane);
                 int(self, r)
             }
-            "v_writelane_b32" => {
+            Operation::VWritelaneB32 => {
                 // The lane given takes the scalar; the others keep their value.
                 let (a, lane) = (s(self, 0)?, s(self, 1)?);
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
@@ -1010,7 +1011,7 @@ impl<'a> Lower<'a> {
                 let r = self.s.m.select(c, is, a, old);
                 int(self, r)
             }
-            "v_readfirstlane_b32"
+            Operation::VReadfirstlaneB32
                 if inst
                     .writes
                     .first()
@@ -1020,7 +1021,7 @@ impl<'a> Lower<'a> {
                 let a = s(self, 0)?;
                 int(self, a)
             }
-            "v_readfirstlane_b32"
+            Operation::VReadfirstlaneB32
                 if matches!(v.src.first(), Some(&Operand::Vector { reg, .. })
                     if inst.read(Reg::V(reg)).is_some_and(|x| self.own_bits.alike.contains(&x))) =>
             {
@@ -1029,7 +1030,7 @@ impl<'a> Lower<'a> {
                 let a = s(self, 0)?;
                 int(self, a)
             }
-            "v_readfirstlane_b32"
+            Operation::VReadfirstlaneB32
                 if self.made_of.reads.contains(&self.cur_site)
                     && matches!(v.src.first(), Some(&Operand::Vector { reg, .. })
                         if inst.read(Reg::V(reg)).is_some_and(|x| self.made.contains_key(&x))) =>
@@ -1040,7 +1041,7 @@ impl<'a> Lower<'a> {
                 let m = inst.read(Reg::V(reg)).and_then(|x| self.made.get(&x).copied()).expect("checked");
                 int(self, m)
             }
-            "v_readfirstlane_b32"
+            Operation::VReadfirstlaneB32
                 if self.scalars.reads.contains(&(self.cur_ir, self.cur_inst))
                     && matches!(v.src.first(), Some(&Operand::Vector { reg, .. })
                         if inst.read(Reg::V(reg)).is_some_and(|x| self.free.contains_key(&x))) =>
@@ -1053,7 +1054,7 @@ impl<'a> Lower<'a> {
                 let made = inst.read(Reg::V(reg)).and_then(|x| self.free.get(&x).copied()).expect("checked");
                 int(self, made)
             }
-            "v_readfirstlane_b32" => {
+            Operation::VReadfirstlaneB32 => {
                 let a = s(self, 0)?;
                 // two host waves that exchange: the console's first lane may be in the other
                 // one, unless every lane holds the same value

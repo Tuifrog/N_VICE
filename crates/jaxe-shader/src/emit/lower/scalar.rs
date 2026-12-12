@@ -3,7 +3,8 @@ impl<'a> Lower<'a> {
         let Fields::Sop { dst, src, imm } = &inst.fields else {
             unreachable!()
         };
-        let name = inst.name();
+        let opcode = inst.machine.operation();
+        let name = opcode.mnemonic().unwrap_or("");
         let scc = inst.write(Reg::Scc);
         let dst_code = match dst {
             Some(Operand::Scalar { code, .. }) => Some(*code),
@@ -13,9 +14,7 @@ impl<'a> Lower<'a> {
         if inst.write(Reg::S(EXEC)).is_some() || self.is_mask(lo) {
             return Err(LANE_MASK);
         }
-        if matches!(
-            name,
-            "s_setreg_imm32_b32" | "s_setreg_b32" | "s_swappc_b64" | "s_version"
+        if matches!(opcode, Operation::SSetregImm32B32 | Operation::SSetregB32 | Operation::SSwappcB64 | Operation::SVersion
         ) || name.starts_with("s_waitcnt")
         {
             // shortcut: of the float MODE register only the round mode of 16-bit results
@@ -23,7 +22,7 @@ impl<'a> Lower<'a> {
             // results arrive as inputs.
             return Err("a register the emitter does not model");
         }
-        if name == "s_getpc_b64" {
+        if opcode == Operation::SGetpcB64 {
             // The address of the next instruction is no number the host has: tables in
             // the code are read by their tracked address. As a number the counter is
             // that instruction's offset in the code, so an address paths join before
@@ -39,7 +38,7 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let src32 = |l: &mut Self, k: usize| -> Result<V, Why> {
             // SOPK arithmetic reads its destination as the first source.
-            if k == 0 && matches!(name, "s_addk_i32" | "s_mulk_i32") {
+            if k == 0 && matches!(opcode, Operation::SAddkI32 | Operation::SMulkI32) {
                 let d = dst.as_ref().ok_or("a missing operand")?;
                 return l.operand(inst, d);
             }
@@ -144,8 +143,8 @@ impl<'a> Lower<'a> {
                 let z = l.s.m.i32(0);
                 l.s.m.cmp(c, pred::NE, o, z)
             };
-            return match name {
-                "s_bcnt0_i32_b64" | "s_bcnt1_i32_b64" => {
+            return match opcode {
+                Operation::SBcnt0I32B64 | Operation::SBcnt1I32B64 => {
                     let (a, b) = (half(self, 0, 0)?, half(self, 0, 1)?);
                     let i32t = self.s.t.i32;
                     let na = self
@@ -155,7 +154,7 @@ impl<'a> Lower<'a> {
                         .s
                         .op(c, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[b]);
                     let ones = self.s.m.bin(c, Bin::Add, na, nb);
-                    let r = if name == "s_bcnt0_i32_b64" {
+                    let r = if opcode == Operation::SBcnt0I32B64 {
                         let width = self.s.m.i32(64);
                         self.s.m.bin(c, Bin::Sub, width, ones)
                     } else {
@@ -167,7 +166,7 @@ impl<'a> Lower<'a> {
                     self.set(scc, Val::Bit(s));
                     Ok(())
                 }
-                "s_ff1_i32_b64" => {
+                Operation::SFf1I32B64 => {
                     // The lowest set bit; -1 for none (as DXIL's first bit low).
                     let (a, b) = (half(self, 0, 0)?, half(self, 0, 1)?);
                     let i32t = self.s.t.i32;
@@ -186,13 +185,13 @@ impl<'a> Lower<'a> {
                     self.set(lo, Val::I32(r));
                     Ok(())
                 }
-                "s_and_b64" | "s_or_b64" | "s_xor_b64" | "s_andn2_b64" | "s_orn2_b64"
-                | "s_nand_b64" | "s_nor_b64" | "s_xnor_b64" | "s_not_b64" => {
+                Operation::SAndB64 | Operation::SOrB64 | Operation::SXorB64 | Operation::SAndn2B64 | Operation::SOrn2B64
+                | Operation::SNandB64 | Operation::SNorB64 | Operation::SXnorB64 | Operation::SNotB64 => {
                     let ones = self.s.m.i32(u32::MAX);
                     let mut r = Vec::new();
                     for h in 0..2u8 {
                         let a = half(self, 0, h)?;
-                        let x = if name == "s_not_b64" {
+                        let x = if opcode == Operation::SNotB64 {
                             self.s.m.bin(c, Bin::Xor, a, ones)
                         } else {
                             let mut b = half(self, 1, h)?;
@@ -205,7 +204,7 @@ impl<'a> Lower<'a> {
                                 _ => Bin::Xor,
                             };
                             let x = self.s.m.bin(c, op, a, b);
-                            if matches!(name, "s_nand_b64" | "s_nor_b64" | "s_xnor_b64") {
+                            if matches!(opcode, Operation::SNandB64 | Operation::SNorB64 | Operation::SXnorB64) {
                                 self.s.m.bin(c, Bin::Xor, x, ones)
                             } else {
                                 x
@@ -219,7 +218,7 @@ impl<'a> Lower<'a> {
                     self.set(scc, Val::Bit(s));
                     Ok(())
                 }
-                "s_lshl_b64" | "s_lshr_b64" | "s_ashr_i64" => {
+                Operation::SLshlB64 | Operation::SLshrB64 | Operation::SAshrI64 => {
                     let (a, b) = (half(self, 0, 0)?, half(self, 0, 1)?);
                     let n = src32(self, 1)?;
                     let i64t = self.s.m.int(64);
@@ -232,9 +231,9 @@ impl<'a> Lower<'a> {
                     let k63 = self.s.m.i32(63);
                     let n = self.s.m.bin(c, Bin::And, n, k63);
                     let n = self.s.m.cast(c, Cast::ZExt, n, i64t);
-                    let op = match name {
-                        "s_lshl_b64" => Bin::Shl,
-                        "s_lshr_b64" => Bin::LShr,
+                    let op = match opcode {
+                        Operation::SLshlB64 => Bin::Shl,
+                        Operation::SLshrB64 => Bin::LShr,
                         _ => Bin::AShr,
                     };
                     let r = self.s.m.bin(c, op, x, n);
@@ -247,7 +246,7 @@ impl<'a> Lower<'a> {
                     self.set(scc, Val::Bit(s));
                     Ok(())
                 }
-                "s_mov_b64" => {
+                Operation::SMovB64 => {
                     // Each half by itself: two numbers that travel as a pair (two scalars
                     // parked in neighbouring VGPR lanes, say) need not both have a value.
                     for (h, v) in [(0, lo), (1, hi)] {
@@ -259,7 +258,7 @@ impl<'a> Lower<'a> {
                     }
                     Ok(())
                 }
-                "s_cselect_b64" => {
+                Operation::SCselectB64 => {
                     let cond = self.scc_in(inst)?;
                     for (h, v) in [(0, lo), (1, hi)] {
                         let (a, b) = (half(self, 0, h)?, half(self, 1, h)?);
@@ -271,7 +270,7 @@ impl<'a> Lower<'a> {
                 _ => Err(name),
             };
         }
-        if let Some(op) = Scalar32Op::decode(name) {
+        if let Some(op) = Scalar32Op::decode(opcode) {
             // All existing mask rejection and operand interpretation above
             // still apply. Immediate values are sign-extended exactly once.
             let a = if op == Scalar32Op::MoveImm { sext16(self) } else { src32(self,0)? };
@@ -284,45 +283,45 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        let (r, carry): (V, Option<V>) = match name {
-            "s_cselect_b32" => {
+        let (r, carry): (V, Option<V>) = match opcode {
+            Operation::SCselectB32 => {
                 let cond = self.scc_in(inst)?;
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
                 (self.s.m.select(c, cond, a, b), None)
             }
-            "s_sext_i32_i8" | "s_sext_i32_i16" => {
+            Operation::SSextI32I8 | Operation::SSextI32I16 => {
                 let a = src32(self, 0)?;
-                let sel = if name == "s_sext_i32_i8" { 0 } else { 4 };
+                let sel = if opcode == Operation::SSextI32I8 { 0 } else { 4 };
                 (self.select_bits(a, sel, true), None)
             }
-            "s_brev_b32" => {
+            Operation::SBrevB32 => {
                 let a = src32(self, 0)?;
                 let r = self
                     .s
                     .op(c, "unary.i32", Attr::ReadNone, self.s.t.i32, 30, &[a]);
                 (r, None)
             }
-            "s_addc_u32" | "s_subb_u32" => {
+            Operation::SAddcU32 | Operation::SSubbU32 => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
                 let cin = self.scc_in(inst)?;
-                let (r, carry) = self.add_sub_carry(c, name == "s_addc_u32", a, b, Some(cin));
+                let (r, carry) = self.add_sub_carry(c, opcode == Operation::SAddcU32, a, b, Some(cin));
                 (r, Some(carry))
             }
-            "s_mul_hi_u32" | "s_mul_hi_i32" => {
+            Operation::SMulHiU32 | Operation::SMulHiI32 => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
                 (self.mul_hi(a, b, name.ends_with("i32")), None)
             }
-            "s_flbit_i32_b32" | "s_flbit_i32" => {
+            Operation::SFlbitI32B32 | Operation::SFlbitI32 => {
                 // The first bit from the top (differing from the sign for
                 // the signed form), -1 for none: DXIL's first-bit-high.
                 let a = src32(self, 0)?;
-                let op = if name == "s_flbit_i32_b32" { 33 } else { 34 };
+                let op = if opcode == Operation::SFlbitI32B32 { 33 } else { 34 };
                 let r = self
                     .s
                     .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, op, &[a]);
                 (r, None)
             }
-            "s_bcnt0_i32_b32" => {
+            Operation::SBcnt0I32B32 => {
                 let a = src32(self, 0)?;
                 let ones = self
                     .s
@@ -330,38 +329,38 @@ impl<'a> Lower<'a> {
                 let width = self.s.m.i32(32);
                 (self.s.m.bin(c, Bin::Sub, width, ones), None)
             }
-            "s_ff1_i32_b32" | "s_bcnt1_i32_b32" => {
+            Operation::SFf1I32B32 | Operation::SBcnt1I32B32 => {
                 // First set bit (-1 for zero, as DXIL's), or the bit count.
                 let a = src32(self, 0)?;
-                let op = if name == "s_ff1_i32_b32" { 32 } else { 31 };
+                let op = if opcode == Operation::SFf1I32B32 { 32 } else { 31 };
                 let r = self
                     .s
                     .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, op, &[a]);
                 (r, None)
             }
-            "s_bfe_u32" | "s_bfe_i32" => {
+            Operation::SBfeU32 | Operation::SBfeI32 => {
                 // src1: offset in bits 0-4, width in bits 16-22.
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
                 let (k16, k127) = (self.s.m.i32(16), self.s.m.i32(0x7F));
                 let w = self.s.m.bin(c, Bin::LShr, b, k16);
                 let w = self.s.m.bin(c, Bin::And, w, k127);
-                (self.bfe(a, b, w, name == "s_bfe_i32"), None)
+                (self.bfe(a, b, w, opcode == Operation::SBfeI32), None)
             }
-            "s_abs_i32" => {
+            Operation::SAbsI32 => {
                 let a = src32(self, 0)?;
                 let z = self.s.m.i32(0);
                 let neg = self.s.m.cmp(c, pred::SLT, a, z);
                 let n = self.s.m.bin(c, Bin::Sub, z, a);
                 (self.s.m.select(c, neg, n, a), None)
             }
-            "s_bitset0_b32" | "s_bitset1_b32" => {
+            Operation::SBitset0B32 | Operation::SBitset1B32 => {
                 // Sets (clears) bit src[4:0] of the destination it reads.
                 let old = self.operand(inst, dst.as_ref().ok_or("a missing operand")?)?;
                 let a = src32(self, 0)?;
                 let (k31, one) = (self.s.m.i32(31), self.s.m.i32(1));
                 let a = self.s.m.bin(c, Bin::And, a, k31);
                 let bit = self.s.m.bin(c, Bin::Shl, one, a);
-                if name == "s_bitset1_b32" {
+                if opcode == Operation::SBitset1B32 {
                     (self.s.m.bin(c, Bin::Or, old, bit), None)
                 } else {
                     let ones = self.s.m.i32(u32::MAX);
@@ -369,7 +368,7 @@ impl<'a> Lower<'a> {
                     (self.s.m.bin(c, Bin::And, old, nb), None)
                 }
             }
-            "s_bfm_b32" => {
+            Operation::SBfmB32 => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
                 let k31 = self.s.m.i32(31);
                 let one = self.s.m.i32(1);
@@ -385,14 +384,12 @@ impl<'a> Lower<'a> {
         if let Some(scc) = scc {
             let val = match carry {
                 Some(k) => Val::Bit(k),
-                None if matches!(
-                    name,
-                    "s_mov_b32"
-                        | "s_movk_i32"
-                        | "s_cselect_b32"
-                        | "s_brev_b32"
-                        | "s_mul_i32"
-                        | "s_mulk_i32"
+                None if matches!(opcode, Operation::SMovB32
+                        | Operation::SMovkI32
+                        | Operation::SCselectB32
+                        | Operation::SBrevB32
+                        | Operation::SMulI32
+                        | Operation::SMulkI32
                 ) =>
                 {
                     return Ok(());
@@ -455,28 +452,28 @@ enum Scalar32Op {
 }
 
 impl Scalar32Op {
-    fn decode(name: &str) -> Option<Self> {
+    fn decode(opcode: Operation) -> Option<Self> {
         use Scalar32Op::*;
-        Some(match name {
-            "s_mov_b32" => Move, "s_movk_i32" => MoveImm, "s_not_b32" => Not,
-            "s_and_b32" => Logic(Bin::And,false,false),
-            "s_or_b32" => Logic(Bin::Or,false,false),
-            "s_xor_b32" => Logic(Bin::Xor,false,false),
-            "s_andn2_b32" => Logic(Bin::And,true,false),
-            "s_orn2_b32" => Logic(Bin::Or,true,false),
-            "s_nand_b32" => Logic(Bin::And,false,true),
-            "s_nor_b32" => Logic(Bin::Or,false,true),
-            "s_xnor_b32" => Logic(Bin::Xor,false,true),
-            "s_lshl_b32" => Shift(Bin::Shl), "s_lshr_b32" => Shift(Bin::LShr),
-            "s_ashr_i32" => Shift(Bin::AShr),
-            "s_add_u32" => Add(false), "s_add_i32" => Add(true),
-            "s_addk_i32" => AddImm,
-            "s_sub_u32" => Sub(false), "s_sub_i32" => Sub(true),
-            "s_mul_i32" => Mul, "s_mulk_i32" => MulImm,
-            "s_min_u32" => MinMax(pred::IULT), "s_max_u32" => MinMax(pred::IUGT),
-            "s_min_i32" => MinMax(pred::SLT), "s_max_i32" => MinMax(pred::SGT),
-            "s_lshl1_add_u32" => ShiftAdd(1), "s_lshl2_add_u32" => ShiftAdd(2),
-            "s_lshl3_add_u32" => ShiftAdd(3), "s_lshl4_add_u32" => ShiftAdd(4),
+        Some(match opcode {
+            Operation::SMovB32 => Move, Operation::SMovkI32 => MoveImm, Operation::SNotB32 => Not,
+            Operation::SAndB32 => Logic(Bin::And,false,false),
+            Operation::SOrB32 => Logic(Bin::Or,false,false),
+            Operation::SXorB32 => Logic(Bin::Xor,false,false),
+            Operation::SAndn2B32 => Logic(Bin::And,true,false),
+            Operation::SOrn2B32 => Logic(Bin::Or,true,false),
+            Operation::SNandB32 => Logic(Bin::And,false,true),
+            Operation::SNorB32 => Logic(Bin::Or,false,true),
+            Operation::SXnorB32 => Logic(Bin::Xor,false,true),
+            Operation::SLshlB32 => Shift(Bin::Shl), Operation::SLshrB32 => Shift(Bin::LShr),
+            Operation::SAshrI32 => Shift(Bin::AShr),
+            Operation::SAddU32 => Add(false), Operation::SAddI32 => Add(true),
+            Operation::SAddkI32 => AddImm,
+            Operation::SSubU32 => Sub(false), Operation::SSubI32 => Sub(true),
+            Operation::SMulI32 => Mul, Operation::SMulkI32 => MulImm,
+            Operation::SMinU32 => MinMax(pred::IULT), Operation::SMaxU32 => MinMax(pred::IUGT),
+            Operation::SMinI32 => MinMax(pred::SLT), Operation::SMaxI32 => MinMax(pred::SGT),
+            Operation::SLshl1AddU32 => ShiftAdd(1), Operation::SLshl2AddU32 => ShiftAdd(2),
+            Operation::SLshl3AddU32 => ShiftAdd(3), Operation::SLshl4AddU32 => ShiftAdd(4),
             _ => return None,
         })
     }
@@ -636,12 +633,12 @@ mod nte2_scalar_production_tests {
         ];
         for (shift,name) in [(1,"s_lshl1_add_u32"),(2,"s_lshl2_add_u32"),(3,"s_lshl3_add_u32"),(4,"s_lshl4_add_u32")] {
             let wide=(u64::from(a)<<shift)+u64::from(b);
-            let op=Scalar32Op::decode(name).unwrap();
+            let op=Scalar32Op::decode(Operation::from_mnemonic(name)).unwrap();
             assert_eq!(op.emit(&mut Cpu,a,Some(b),true),(wide as u32,Some(wide>u64::from(u32::MAX))));
             assert_eq!(op.emit(&mut Cpu,a,Some(b),false),(wide as u32,None));
         }
         for (name,want,cc) in cases {
-            let op=Scalar32Op::decode(name).unwrap();
+            let op=Scalar32Op::decode(Operation::from_mnemonic(name)).unwrap();
             let first=if op==Scalar32Op::MoveImm {a as i16 as i32 as u32}else{a};
             let second=if op.uses_imm() {b as i16 as i32 as u32}else{b};
             let second=(!op.unary()).then_some(second);
@@ -675,13 +672,13 @@ mod nte2_scalar_production_tests {
                 ("v_max_i32",(a as i32).max(b as i32) as u32),
             ];
             for (name,want) in cases {
-                let (op,reverse)=vector32_recipe(name).unwrap();
+                let (op,reverse)=vector32_recipe(Operation::from_mnemonic(name)).unwrap();
                 let (a,b)=if reverse {(b,a)} else {(a,b)};
                 assert_eq!(op.emit(&mut Cpu,a,(!op.unary()).then_some(b),false),(want,None),"{name}");
             }
         }}
-        assert!(vector32_recipe("v_add_f32").is_none());
-        assert!(vector32_recipe("v_add_co_u32").is_none());
+        assert!(vector32_recipe(Operation::VAddF32).is_none());
+        assert!(vector32_recipe(Operation::VAddCoU32).is_none());
     }
 
     #[test]
@@ -701,7 +698,7 @@ mod nte2_scalar_production_tests {
     #[test]
     fn unsupported_operations_remain_legacy() {
         for name in ["s_addc_u32","s_cselect_b32","s_mov_b64","s_and_saveexec_b64","s_barrier","v_add_u32"] {
-            assert!(Scalar32Op::decode(name).is_none());
+            assert!(Scalar32Op::decode(Operation::from_mnemonic(name)).is_none());
         }
     }
 }

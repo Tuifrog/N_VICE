@@ -6,7 +6,8 @@ impl<'a> Lower<'a> {
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
         let offset = inst.machine.offset;
         self.cur_inst = i;
-        let name = inst.name();
+        let opcode = inst.machine.operation();
+        let name = opcode.mnemonic().unwrap_or("");
         self.cur_site = (b, i);
         self.local_ok = name.starts_with("s_bcnt1_i32_")
             || name.starts_with("s_ff1_i32_")
@@ -17,9 +18,7 @@ impl<'a> Lower<'a> {
                 name.starts_with("s_bcnt1_i32_")
                     || name.starts_with("s_ff1_i32_")
                     || name.starts_with("v_mbcnt_")
-                    || matches!(
-                        name,
-                        "s_cmp_eq_u32" | "s_cmp_lg_u32" | "s_cmp_eq_u64" | "s_cmp_lg_u64"
+                    || matches!(opcode, Operation::SCmpEqU32 | Operation::SCmpLgU32 | Operation::SCmpEqU64 | Operation::SCmpLgU64
                     )
             }
             // Mesh: only "do all lanes hold the first lane's value?" (`uniform_test`), which
@@ -30,7 +29,7 @@ impl<'a> Lower<'a> {
             || matches!(inst.fields, Fields::Flat { .. }) && !name.starts_with("global_load_")
             || name.contains("store")
             || name.contains("atomic")
-            || name == "s_barrier"
+            || opcode == Operation::SBarrier
             || matches!(inst.fields, Fields::Ds { .. })
                 && !(name.starts_with("ds_read")
                     || name.starts_with("ds_swizzle")
@@ -112,15 +111,15 @@ impl<'a> Lower<'a> {
             self.memory_fence();
         }
         // (`JAXE_MESH_COUNTS=exact`: the output counts follow the block's first barrier)
-        let counts_here = name == "s_barrier"
+        let counts_here = opcode == Operation::SBarrier
             && matches!(self.mesh_counts, Some((at, _)) if at == b)
             && self.x.p.blocks[b].insts.iter().position(|i| i.name() == "s_barrier") == Some(i);
         let r = match &inst.fields {
             _ if self.made_of.evals.contains(&(b, i)) => self.make(inst, b, i),
             Fields::Sop { .. } => self.sop(inst),
-            Fields::Sopp { imm } if name == "s_sendmsg" && *imm & 0xF == GS_ALLOC_REQ => self.mesh_request(inst),
-            Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
-            Fields::Sopp { .. } if name == "s_barrier" => {
+            Fields::Sopp { imm } if opcode == Operation::SSendmsg && *imm & 0xF == GS_ALLOC_REQ => self.mesh_request(inst),
+            Fields::Sopp { .. } if opcode == Operation::SBarrier && self.no_barrier.contains(&b) => Ok(()),
+            Fields::Sopp { .. } if opcode == Operation::SBarrier => {
                 // Thread-group sync with a shared-memory fence, and a UAV
                 // fence when the program writes UAVs (the waits before an
                 // s_barrier make those writes visible on the console).
