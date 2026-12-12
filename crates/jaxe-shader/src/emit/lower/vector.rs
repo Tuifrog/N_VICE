@@ -213,11 +213,11 @@ impl<'a> Lower<'a> {
         let s = |l: &mut Self, k| l.src(inst, k);
         let float = |l: &mut Self, r: V| l.write_f(inst, r, guard);
         let int = |l: &mut Self, r: V| l.write_i(inst, r, guard);
-        if let Some(r) = self.valu16(inst, name, guard) {
+        if let Some(r) = self.valu16(inst, opcode, guard) {
             return r;
         }
-        if let Some(op) = name.strip_prefix("v_pk_") {
-            return self.packed16(inst, op, guard);
+        if matches!(opcode, Operation::VPkAddF16 | Operation::VPkAddI16 | Operation::VPkAddU16 | Operation::VPkAshrrevI16 | Operation::VPkFmaF16 | Operation::VPkFmacF16 | Operation::VPkLshlrevB16 | Operation::VPkLshrrevB16 | Operation::VPkMadI16 | Operation::VPkMadU16 | Operation::VPkMaxF16 | Operation::VPkMaxI16 | Operation::VPkMaxU16 | Operation::VPkMinF16 | Operation::VPkMinI16 | Operation::VPkMinU16 | Operation::VPkMulF16 | Operation::VPkMulLoU16 | Operation::VPkSubI16 | Operation::VPkSubU16) {
+            return self.packed16(inst, opcode, guard);
         }
         if let Some((op, inputs, accumulator)) = Float32Op::decode(opcode) {
             let a = f(self, 0)?;

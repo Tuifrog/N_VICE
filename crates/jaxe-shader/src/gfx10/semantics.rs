@@ -383,3 +383,56 @@ mod tests {
         assert_eq!(Operation::VAddF32.mask_operation(), None);
     }
 }
+
+
+/// Algebra used by both the SSA boolean graph and integer-word lowering.
+/// The backend chooses the representation; the operation's truth table is
+/// defined exactly once here.
+pub(crate) trait MaskBackend {
+    type Word: Copy;
+    fn and(&mut self,a:Self::Word,b:Self::Word)->Self::Word;
+    fn or(&mut self,a:Self::Word,b:Self::Word)->Self::Word;
+    fn xor(&mut self,a:Self::Word,b:Self::Word)->Self::Word;
+    fn not(&mut self,a:Self::Word)->Self::Word;
+}
+impl MaskLogic {
+    pub(crate) fn binary<B:MaskBackend>(self,b:&mut B,a:B::Word,c:B::Word)->Option<B::Word> {
+        Some(match self {
+            Self::And => b.and(a,c),
+            Self::Or => b.or(a,c),
+            Self::Xor => b.xor(a,c),
+            Self::Andn2 => { let n=b.not(c); b.and(a,n) }
+            Self::Orn2 => { let n=b.not(c); b.or(a,n) }
+            Self::Andn1 => { let n=b.not(a); b.and(n,c) }
+            Self::Orn1 => { let n=b.not(a); b.or(n,c) }
+            Self::Nand => { let r=b.and(a,c); b.not(r) }
+            Self::Nor => { let r=b.or(a,c); b.not(r) }
+            Self::Xnor => { let r=b.xor(a,c); b.not(r) }
+            _ => return None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod logic_tests {
+    use super::*;
+    struct Cpu;
+    impl MaskBackend for Cpu {
+        type Word=bool;
+        fn and(&mut self,a:bool,b:bool)->bool {a&b}
+        fn or(&mut self,a:bool,b:bool)->bool {a|b}
+        fn xor(&mut self,a:bool,b:bool)->bool {a^b}
+        fn not(&mut self,a:bool)->bool {!a}
+    }
+    #[test]
+    fn all_binary_mask_truth_tables() {
+        for a in [false,true] { for b in [false,true] {
+            for (op,want) in [
+                (MaskLogic::And,a&b),(MaskLogic::Or,a|b),(MaskLogic::Xor,a^b),
+                (MaskLogic::Andn2,a&!b),(MaskLogic::Orn2,a|!b),
+                (MaskLogic::Andn1,!a&b),(MaskLogic::Orn1,!a|b),
+                (MaskLogic::Nand,!(a&b)),(MaskLogic::Nor,!(a|b)),(MaskLogic::Xnor,!(a^b)),
+            ] { assert_eq!(op.binary(&mut Cpu,a,b),Some(want)); }
+        }}
+    }
+}

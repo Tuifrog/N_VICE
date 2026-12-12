@@ -4,7 +4,7 @@
 //! in dwords, which depends on the opcode (read from its name) and, for lane
 //! masks (VCC, EXEC, compare results), on the wave size.
 
-use super::{Encoding, Instruction};
+use super::{Encoding, Instruction, Operation};
 
 /// A source or destination of an instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,22 +189,23 @@ pub enum Dpp {
 impl Instruction {
     /// Decodes the operand fields. `wave64` sizes lane masks.
     pub fn fields(&self, wave64: bool) -> Fields {
-        let name = self.name().unwrap_or("");
+        let opcode = self.operation();
+        let name = opcode.mnemonic().unwrap_or("");
         let w = |i: usize| self.words.get(i).copied().unwrap_or(0);
         let (w0, w1) = (w(0), w(1));
         let bit = |word: u32, n: u32| word >> n & 1 != 0;
         let cache = |glc, slc, dlc| Cache { glc, slc, dlc };
         match self.encoding {
             Encoding::Sop2 | Encoding::Sop1 | Encoding::Sopc => {
-                let (dst, src0, src1) = salu_dwords(name);
+                let (dst, src0, src1) = salu_dwords(opcode);
                 let sdst = scalar((w0 >> 16 & 0x7F) as u8, dst);
                 let ssrc = |shift: u32, dwords| source(w0 >> shift & 0xFF, dwords, w1);
                 let (dst, src) = match self.encoding {
                     Encoding::Sop2 => (Some(sdst), vec![ssrc(0, src0), ssrc(8, src1)]),
                     Encoding::Sopc => (None, vec![ssrc(0, src0), ssrc(8, src1)]),
-                    _ => match name {
-                        "s_getpc_b64" => (Some(sdst), vec![]),
-                        "s_setpc_b64" | "s_rfe_b64" => (None, vec![ssrc(0, src0)]),
+                    _ => match opcode {
+                        Operation::SGetpcB64 => (Some(sdst), vec![]),
+                        Operation::SSetpcB64 | Operation::SRfeB64 => (None, vec![ssrc(0, src0)]),
                         _ => (Some(sdst), vec![ssrc(0, src0)]),
                     },
                 };
@@ -215,13 +216,11 @@ impl Instruction {
                 }
             }
             Encoding::Sopk => {
-                let sdst = scalar((w0 >> 16 & 0x7F) as u8, 1 + u8::from(name == "s_call_b64"));
-                let (dst, src) = match name {
-                    "s_setreg_imm32_b32" => (None, vec![Operand::Literal(w1)]),
-                    "s_version" => (None, vec![]),
-                    n if n.starts_with("s_cmpk_")
-                        || n.starts_with("s_waitcnt_")
-                        || n == "s_setreg_b32" =>
+                let sdst = scalar((w0 >> 16 & 0x7F) as u8, 1 + u8::from(opcode == Operation::SCallB64));
+                let (dst, src) = match opcode {
+                    Operation::SSetregImm32B32 => (None, vec![Operand::Literal(w1)]),
+                    Operation::SVersion => (None, vec![]),
+                    Operation::SCmpkEqI32 | Operation::SCmpkEqU32 | Operation::SCmpkGeI32 | Operation::SCmpkGeU32 | Operation::SCmpkGtI32 | Operation::SCmpkGtU32 | Operation::SCmpkLeI32 | Operation::SCmpkLeU32 | Operation::SCmpkLgI32 | Operation::SCmpkLgU32 | Operation::SCmpkLtI32 | Operation::SCmpkLtU32 | Operation::SSetregB32 | Operation::SWaitcntDepctr | Operation::SWaitcntExpcnt | Operation::SWaitcntLgkmcnt | Operation::SWaitcntVmcnt | Operation::SWaitcntVscnt =>
                     {
                         (None, vec![sdst])
                     }
@@ -251,13 +250,13 @@ impl Instruction {
                 }
             }
             Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 | Encoding::Vop3p => {
-                Fields::Valu(self.valu(name, if wave64 { 2 } else { 1 }))
+                Fields::Valu(self.valu(opcode, if wave64 { 2 } else { 1 }))
             }
             Encoding::Vintrp => {
                 let vsrc = (w0 & 0xFF) as u8;
                 Fields::Vintrp {
                     dst: vector(w0 >> 18, 1),
-                    src: if name == "v_interp_mov_f32" {
+                    src: if opcode == Operation::VInterpMovF32 {
                         Operand::Const(vsrc)
                     } else {
                         vector(vsrc.into(), 1)
@@ -428,21 +427,21 @@ impl Instruction {
         }
     }
 
-    fn valu(&self, name: &str, lanes: u8) -> Valu {
+    fn valu(&self, opcode: Operation, lanes: u8) -> Valu {
         // No operands; the console compiler stores a shader hash in their fields.
-        if matches!(name, "v_nop" | "v_pipeflush" | "v_clrexcp") {
+        if matches!(opcode, Operation::VNop | Operation::VPipeflush | Operation::VClrexcp) {
             return Valu::default();
         }
         let w = |i: usize| self.words.get(i).copied().unwrap_or(0);
         let w0 = w(0);
-        let (dst_n, src_n) = valu_dwords(name);
+        let (dst_n, src_n) = valu_dwords(opcode);
         let compare = match self.encoding {
             Encoding::Vopc => true,
             Encoding::Vop3 => self.opcode < 0x100,
             _ => false,
         };
-        let vop3b = VOP3B.contains(&name);
-        let carry_in = name.ends_with("_co_ci_u32") || name == "v_cndmask_b32";
+        let vop3b = VOP3B.contains(&opcode);
+        let carry_in = matches!(opcode, Operation::VAddCoCiU32 | Operation::VSubCoCiU32 | Operation::VSubrevCoCiU32) || opcode == Operation::VCndmaskB32;
         let mut v = Valu::default();
         match self.encoding {
             Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc => {
@@ -505,7 +504,7 @@ impl Instruction {
                 let op1 = source(src1, src_n[1], ext);
                 match self.encoding {
                     Encoding::Vopc => {
-                        let mask = if name.starts_with("v_cmpx") {
+                        let mask = if opcode.writes_exec_compare() {
                             EXEC
                         } else {
                             VCC
@@ -514,16 +513,16 @@ impl Instruction {
                         v.src = vec![op0, op1];
                     }
                     Encoding::Vop1 => {
-                        v.dst = Some(valu_dst(name, w0 >> 17 & 0xFF, dst_n));
+                        v.dst = Some(valu_dst(opcode, w0 >> 17 & 0xFF, dst_n));
                         v.src = vec![op0];
                     }
                     _ => {
                         v.dst = Some(vector(w0 >> 17 & 0xFF, dst_n));
-                        v.src = match name {
-                            n if n.ends_with("mk_f32") || n.ends_with("mk_f16") => {
+                        v.src = match opcode {
+                            Operation::VFmamkF16 | Operation::VFmamkF32 | Operation::VMadmkF32 => {
                                 vec![op0, Operand::Literal(ext), op1]
                             }
-                            n if n.ends_with("ak_f32") || n.ends_with("ak_f16") => {
+                            Operation::VFmaakF16 | Operation::VFmaakF32 | Operation::VMadakF32 => {
                                 vec![op0, op1, Operand::Literal(ext)]
                             }
                             _ => vec![op0, op1],
@@ -531,7 +530,7 @@ impl Instruction {
                         if carry_in {
                             v.src.push(scalar(VCC, lanes));
                         }
-                        if name.ends_with("_co_ci_u32") {
+                        if matches!(opcode, Operation::VAddCoCiU32 | Operation::VSubCoCiU32 | Operation::VSubrevCoCiU32) {
                             v.carry = Some(scalar(VCC, lanes));
                         }
                     }
@@ -542,9 +541,7 @@ impl Instruction {
                 let field = |i: u32| w1 >> (9 * i) & 0x1FF;
                 let count = match self.opcode {
                     _ if self.encoding == Encoding::Vop3p => {
-                        if name.starts_with("v_pk_")
-                            && !name.contains("_fma_")
-                            && !name.contains("_mad_")
+                        if matches!(opcode, Operation::VPkAddF16 | Operation::VPkAddI16 | Operation::VPkAddU16 | Operation::VPkAshrrevI16 | Operation::VPkFmacF16 | Operation::VPkLshlrevB16 | Operation::VPkLshrrevB16 | Operation::VPkMaxF16 | Operation::VPkMaxI16 | Operation::VPkMaxU16 | Operation::VPkMinF16 | Operation::VPkMinI16 | Operation::VPkMinU16 | Operation::VPkMulF16 | Operation::VPkMulLoU16 | Operation::VPkSubI16 | Operation::VPkSubU16)
                         {
                             2
                         } else {
@@ -554,13 +551,13 @@ impl Instruction {
                     0x000..0x100 => 2,
                     0x100..0x140 => 2 + usize::from(carry_in),
                     0x180..0x200 => 1,
-                    _ if VOP3_TWO_SOURCES.contains(&name) => 2,
+                    _ if VOP3_TWO_SOURCES.contains(&opcode) => 2,
                     _ => 3,
                 };
                 v.src = (0..count)
                     .map(|i| {
                         let code = field(i as u32);
-                        if i == 0 && name.starts_with("v_interp_") {
+                        if i == 0 && matches!(opcode, Operation::VInterpMovF32 | Operation::VInterpP1F32 | Operation::VInterpP1llF16 | Operation::VInterpP1lvF16 | Operation::VInterpP2F16 | Operation::VInterpP2F32) {
                             Operand::Attr {
                                 index: (code & 0x3F) as u8,
                                 chan: (code >> 6 & 3) as u8,
@@ -592,7 +589,7 @@ impl Instruction {
                 v.dst = Some(if compare {
                     scalar(vdst as u8, lanes)
                 } else {
-                    valu_dst(name, vdst, dst_n)
+                    valu_dst(opcode, vdst, dst_n)
                 });
             }
             _ => unreachable!("not a VALU encoding"),
@@ -602,66 +599,66 @@ impl Instruction {
 }
 
 /// VOP3-only opcodes that take two sources (the rest take three).
-const VOP3_TWO_SOURCES: &[&str] = &[
-    "v_add_f64",
-    "v_mul_f64",
-    "v_min_f64",
-    "v_max_f64",
-    "v_ldexp_f64",
-    "v_mul_lo_u32",
-    "v_mul_hi_u32",
-    "v_mul_lo_i32",
-    "v_mul_hi_i32",
-    "v_trig_preop_f64",
-    "v_lshlrev_b64",
-    "v_lshrrev_b64",
-    "v_ashrrev_i64",
-    "v_add_nc_u16",
-    "v_sub_nc_u16",
-    "v_mul_lo_u16",
-    "v_lshrrev_b16",
-    "v_ashrrev_i16",
-    "v_max_u16",
-    "v_max_i16",
-    "v_min_u16",
-    "v_min_i16",
-    "v_add_nc_i16",
-    "v_sub_nc_i16",
-    "v_add_co_u32",
-    "v_sub_co_u32",
-    "v_subrev_co_u32",
-    "v_pack_b32_f16",
-    "v_cvt_pknorm_i16_f16",
-    "v_cvt_pknorm_u16_f16",
-    "v_lshlrev_b16",
-    "v_interp_p1ll_f16",
-    "v_readlane_b32",
-    "v_writelane_b32",
-    "v_ldexp_f32",
-    "v_bfm_b32",
-    "v_bcnt_u32_b32",
-    "v_mbcnt_lo_u32_b32",
-    "v_mbcnt_hi_u32_b32",
-    "v_cvt_pknorm_i16_f32",
-    "v_cvt_pknorm_u16_f32",
-    "v_cvt_pk_u16_u32",
-    "v_cvt_pk_i16_i32",
-    "v_sub_nc_i32",
-    "v_add_nc_i32",
+const VOP3_TWO_SOURCES: &[Operation] = &[
+    Operation::VAddF64,
+    Operation::VMulF64,
+    Operation::VMinF64,
+    Operation::VMaxF64,
+    Operation::VLdexpF64,
+    Operation::VMulLoU32,
+    Operation::VMulHiU32,
+    Operation::VMulLoI32,
+    Operation::VMulHiI32,
+    Operation::VTrigPreopF64,
+    Operation::VLshlrevB64,
+    Operation::VLshrrevB64,
+    Operation::VAshrrevI64,
+    Operation::VAddNcU16,
+    Operation::VSubNcU16,
+    Operation::VMulLoU16,
+    Operation::VLshrrevB16,
+    Operation::VAshrrevI16,
+    Operation::VMaxU16,
+    Operation::VMaxI16,
+    Operation::VMinU16,
+    Operation::VMinI16,
+    Operation::VAddNcI16,
+    Operation::VSubNcI16,
+    Operation::VAddCoU32,
+    Operation::VSubCoU32,
+    Operation::VSubrevCoU32,
+    Operation::VPackB32F16,
+    Operation::VCvtPknormI16F16,
+    Operation::VCvtPknormU16F16,
+    Operation::VLshlrevB16,
+    Operation::VInterpP1llF16,
+    Operation::VReadlaneB32,
+    Operation::VWritelaneB32,
+    Operation::VLdexpF32,
+    Operation::VBfmB32,
+    Operation::VBcntU32B32,
+    Operation::VMbcntLoU32B32,
+    Operation::VMbcntHiU32B32,
+    Operation::VCvtPknormI16F32,
+    Operation::VCvtPknormU16F32,
+    Operation::VCvtPkU16U32,
+    Operation::VCvtPkI16I32,
+    Operation::VSubNcI32,
+    Operation::VAddNcI32,
 ];
 
 /// VOP3 opcodes whose bits 14:8 hold a scalar destination instead of `abs`/`opsel`.
-const VOP3B: &[&str] = &[
-    "v_add_co_u32",
-    "v_sub_co_u32",
-    "v_subrev_co_u32",
-    "v_add_co_ci_u32",
-    "v_sub_co_ci_u32",
-    "v_subrev_co_ci_u32",
-    "v_div_scale_f32",
-    "v_div_scale_f64",
-    "v_mad_u64_u32",
-    "v_mad_i64_i32",
+const VOP3B: &[Operation] = &[
+    Operation::VAddCoU32,
+    Operation::VSubCoU32,
+    Operation::VSubrevCoU32,
+    Operation::VAddCoCiU32,
+    Operation::VSubCoCiU32,
+    Operation::VSubrevCoCiU32,
+    Operation::VDivScaleF32,
+    Operation::VDivScaleF64,
+    Operation::VMadU64U32,
+    Operation::VMadI64I32,
 ];
 
 fn scalar(code: u8, dwords: u8) -> Operand {
@@ -686,9 +683,9 @@ fn source(code: u32, dwords: u8, literal: u32) -> Operand {
 }
 
 /// VALU destinations that are SGPRs.
-fn valu_dst(name: &str, field: u32, dwords: u8) -> Operand {
-    match name {
-        "v_readlane_b32" | "v_readfirstlane_b32" => scalar(field as u8, 1),
+fn valu_dst(opcode: Operation, field: u32, dwords: u8) -> Operand {
+    match opcode {
+        Operation::VReadlaneB32 | Operation::VReadfirstlaneB32 => scalar(field as u8, 1),
         _ => vector(field, dwords),
     }
 }
@@ -702,48 +699,231 @@ pub(super) fn ds_pair(name: &str) -> bool {
     })
 }
 
-/// Dwords of a type suffix such as `b64` or `f32`.
-fn type_dwords(token: &str) -> u8 {
-    match token {
-        "b64" | "u64" | "i64" | "f64" => 2,
-        _ => 1,
+/// Arithmetic operand widths are determined once by opcode identity, not by
+/// splitting mnemonic strings or allocating temporary token vectors.
+fn salu_dwords(opcode: Operation) -> (u8,u8,u8) {
+    match opcode {
+        Operation::SAndB64
+        | Operation::SAndSaveexecB64
+        | Operation::SAndn1SaveexecB64
+        | Operation::SAndn1WrexecB64
+        | Operation::SAndn2B64
+        | Operation::SAndn2SaveexecB64
+        | Operation::SAndn2WrexecB64
+        | Operation::SBrevB64
+        | Operation::SCallB64
+        | Operation::SCmovB64
+        | Operation::SCmpEqU64
+        | Operation::SCmpLgU64
+        | Operation::SCselectB64
+        | Operation::SGetpcB64
+        | Operation::SMovB64
+        | Operation::SMovreldB64
+        | Operation::SMovrelsB64
+        | Operation::SNandB64
+        | Operation::SNandSaveexecB64
+        | Operation::SNorB64
+        | Operation::SNorSaveexecB64
+        | Operation::SNotB64
+        | Operation::SOrB64
+        | Operation::SOrSaveexecB64
+        | Operation::SOrn1SaveexecB64
+        | Operation::SOrn2B64
+        | Operation::SOrn2SaveexecB64
+        | Operation::SQuadmaskB64
+        | Operation::SRfeB64
+        | Operation::SSetpcB64
+        | Operation::SSwappcB64
+        | Operation::SWqmB64
+        | Operation::SXnorB64
+        | Operation::SXnorSaveexecB64
+        | Operation::SXorB64
+        | Operation::SXorSaveexecB64 => (2, 2, 2),
+        Operation::SAshrI64
+        | Operation::SBfeI64
+        | Operation::SBfeU64
+        | Operation::SBitcmp0B64
+        | Operation::SBitcmp1B64
+        | Operation::SLshlB64
+        | Operation::SLshrB64 => (2, 2, 1),
+        Operation::SBcnt0I32B64
+        | Operation::SBcnt1I32B64
+        | Operation::SFf0I32B64
+        | Operation::SFf1I32B64
+        | Operation::SFlbitI32B64
+        | Operation::SFlbitI32I64 => (1, 2, 2),
+        Operation::SBfmB64
+        | Operation::SBitreplicateB64B32
+        | Operation::SBitset0B64
+        | Operation::SBitset1B64 => (2, 1, 1),
+        _ => (1,1,1),
     }
 }
 
-/// (sdst, ssrc0, ssrc1) dwords of a scalar ALU opcode.
-fn salu_dwords(name: &str) -> (u8, u8, u8) {
-    match name {
-        "s_lshl_b64" | "s_lshr_b64" | "s_ashr_i64" | "s_bfe_u64" | "s_bfe_i64"
-        | "s_bitcmp0_b64" | "s_bitcmp1_b64" => (2, 2, 1),
-        "s_bfm_b64" | "s_bitset0_b64" | "s_bitset1_b64" | "s_bitreplicate_b64_b32" => (2, 1, 1),
-        "s_bcnt0_i32_b64" | "s_bcnt1_i32_b64" | "s_ff0_i32_b64" | "s_ff1_i32_b64"
-        | "s_flbit_i32_b64" | "s_flbit_i32_i64" => (1, 2, 2),
-        _ => {
-            let n = type_dwords(name.rsplit('_').next().unwrap_or(""));
-            (n, n, n)
-        }
+fn valu_dwords(opcode: Operation) -> (u8,[u8;3]) {
+    match opcode {
+        Operation::VAddF64
+        | Operation::VCeilF64
+        | Operation::VCmpEqF64
+        | Operation::VCmpEqI64
+        | Operation::VCmpEqU64
+        | Operation::VCmpFF64
+        | Operation::VCmpFI64
+        | Operation::VCmpFU64
+        | Operation::VCmpGeF64
+        | Operation::VCmpGeI64
+        | Operation::VCmpGeU64
+        | Operation::VCmpGtF64
+        | Operation::VCmpGtI64
+        | Operation::VCmpGtU64
+        | Operation::VCmpLeF64
+        | Operation::VCmpLeI64
+        | Operation::VCmpLeU64
+        | Operation::VCmpLgF64
+        | Operation::VCmpLtF64
+        | Operation::VCmpLtI64
+        | Operation::VCmpLtU64
+        | Operation::VCmpNeI64
+        | Operation::VCmpNeU64
+        | Operation::VCmpNeqF64
+        | Operation::VCmpNgeF64
+        | Operation::VCmpNgtF64
+        | Operation::VCmpNleF64
+        | Operation::VCmpNlgF64
+        | Operation::VCmpNltF64
+        | Operation::VCmpOF64
+        | Operation::VCmpTI64
+        | Operation::VCmpTU64
+        | Operation::VCmpTruF64
+        | Operation::VCmpUF64
+        | Operation::VCmpxEqF64
+        | Operation::VCmpxEqI64
+        | Operation::VCmpxEqU64
+        | Operation::VCmpxFF64
+        | Operation::VCmpxFI64
+        | Operation::VCmpxFU64
+        | Operation::VCmpxGeF64
+        | Operation::VCmpxGeI64
+        | Operation::VCmpxGeU64
+        | Operation::VCmpxGtF64
+        | Operation::VCmpxGtI64
+        | Operation::VCmpxGtU64
+        | Operation::VCmpxLeF64
+        | Operation::VCmpxLeI64
+        | Operation::VCmpxLeU64
+        | Operation::VCmpxLgF64
+        | Operation::VCmpxLtF64
+        | Operation::VCmpxLtI64
+        | Operation::VCmpxLtU64
+        | Operation::VCmpxNeI64
+        | Operation::VCmpxNeU64
+        | Operation::VCmpxNeqF64
+        | Operation::VCmpxNgeF64
+        | Operation::VCmpxNgtF64
+        | Operation::VCmpxNleF64
+        | Operation::VCmpxNlgF64
+        | Operation::VCmpxNltF64
+        | Operation::VCmpxOF64
+        | Operation::VCmpxTI64
+        | Operation::VCmpxTU64
+        | Operation::VCmpxTruF64
+        | Operation::VCmpxUF64
+        | Operation::VDivFixupF64
+        | Operation::VDivFmasF64
+        | Operation::VDivScaleF64
+        | Operation::VFloorF64
+        | Operation::VFmaF64
+        | Operation::VFractF64
+        | Operation::VFrexpMantF64
+        | Operation::VMaxF64
+        | Operation::VMinF64
+        | Operation::VMulF64
+        | Operation::VRcpF64
+        | Operation::VRndneF64
+        | Operation::VRsqF64
+        | Operation::VSqrtF64
+        | Operation::VTruncF64 => (2, [2, 2, 2]),
+        Operation::VAshrrevI64
+        | Operation::VLshlrevB64
+        | Operation::VLshrrevB64 => (2, [1, 2, 2]),
+        Operation::VCmpClassF64
+        | Operation::VCmpxClassF64
+        | Operation::VLdexpF64
+        | Operation::VMqsadPkU16U8
+        | Operation::VQsadPkU16U8
+        | Operation::VTrigPreopF64 => (2, [2, 1, 2]),
+        Operation::VCvtF32F64
+        | Operation::VCvtI32F64
+        | Operation::VCvtU32F64
+        | Operation::VFrexpExpI32F64 => (1, [2, 2, 2]),
+        Operation::VCvtF64F32
+        | Operation::VCvtF64I32
+        | Operation::VCvtF64U32 => (2, [1, 1, 1]),
+        Operation::VMadI64I32
+        | Operation::VMadU64U32 => (2, [1, 1, 2]),
+        Operation::VMqsadU32U8 => (4, [2, 1, 4]),
+        _ => (1,[1;3]),
     }
 }
 
-/// (vdst, [src0, src1, src2]) dwords of a VALU opcode.
-fn valu_dwords(name: &str) -> (u8, [u8; 3]) {
-    let parts: Vec<&str> = name.split('_').collect();
-    match name {
-        "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64" => (2, [1, 2, 2]),
-        "v_ldexp_f64" | "v_trig_preop_f64" | "v_cmp_class_f64" | "v_cmpx_class_f64" => {
-            (2, [2, 1, 2])
+#[cfg(test)]
+mod arithmetic_width_tests {
+    use super::*;
+    /// Dwords of a type suffix such as `b64` or `f32`.
+    fn type_dwords(token: &str) -> u8 {
+        match token {
+            "b64" | "u64" | "i64" | "f64" => 2,
+            _ => 1,
         }
-        "v_mad_u64_u32" | "v_mad_i64_i32" => (2, [1, 1, 2]),
-        "v_qsad_pk_u16_u8" | "v_mqsad_pk_u16_u8" => (2, [2, 1, 2]),
-        "v_mqsad_u32_u8" => (4, [2, 1, 4]),
-        "v_frexp_exp_i32_f64" => (1, [2; 3]),
-        _ if parts.len() == 4 && parts[1] == "cvt" => {
-            (type_dwords(parts[2]), [type_dwords(parts[3]); 3])
+    }
+    
+    /// (sdst, ssrc0, ssrc1) dwords of a scalar ALU opcode.
+    fn reference_salu_dwords(name: &str) -> (u8, u8, u8) {
+        match name {
+            "s_lshl_b64" | "s_lshr_b64" | "s_ashr_i64" | "s_bfe_u64" | "s_bfe_i64"
+            | "s_bitcmp0_b64" | "s_bitcmp1_b64" => (2, 2, 1),
+            "s_bfm_b64" | "s_bitset0_b64" | "s_bitset1_b64" | "s_bitreplicate_b64_b32" => (2, 1, 1),
+            "s_bcnt0_i32_b64" | "s_bcnt1_i32_b64" | "s_ff0_i32_b64" | "s_ff1_i32_b64"
+            | "s_flbit_i32_b64" | "s_flbit_i32_i64" => (1, 2, 2),
+            _ => {
+                let n = type_dwords(name.rsplit('_').next().unwrap_or(""));
+                (n, n, n)
+            }
         }
-        _ => {
-            let n = type_dwords(parts.last().copied().unwrap_or(""));
-            (n, [n; 3])
+    }
+    
+    /// (vdst, [src0, src1, src2]) dwords of a VALU opcode.
+    fn reference_valu_dwords(name: &str) -> (u8, [u8; 3]) {
+        let parts: Vec<&str> = name.split('_').collect();
+        match name {
+            "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64" => (2, [1, 2, 2]),
+            "v_ldexp_f64" | "v_trig_preop_f64" | "v_cmp_class_f64" | "v_cmpx_class_f64" => {
+                (2, [2, 1, 2])
+            }
+            "v_mad_u64_u32" | "v_mad_i64_i32" => (2, [1, 1, 2]),
+            "v_qsad_pk_u16_u8" | "v_mqsad_pk_u16_u8" => (2, [2, 1, 2]),
+            "v_mqsad_u32_u8" => (4, [2, 1, 4]),
+            "v_frexp_exp_i32_f64" => (1, [2; 3]),
+            _ if parts.len() == 4 && parts[1] == "cvt" => {
+                (type_dwords(parts[2]), [type_dwords(parts[3]); 3])
+            }
+            _ => {
+                let n = type_dwords(parts.last().copied().unwrap_or(""));
+                (n, [n; 3])
+            }
         }
+    }
+    
+    
+    #[test]
+    fn every_arithmetic_opcode_preserves_previous_operand_widths() {
+        for &opcode in Operation::ALL {
+            let name=opcode.mnemonic().unwrap();
+            if name.starts_with("s_") { assert_eq!(salu_dwords(opcode),reference_salu_dwords(name),"{name}"); }
+            if name.starts_with("v_") { assert_eq!(valu_dwords(opcode),reference_valu_dwords(name),"{name}"); }
+        }
+        assert_eq!(salu_dwords(Operation::Unknown),(1,1,1));
+        assert_eq!(valu_dwords(Operation::Unknown),(1,[1;3]));
     }
 }
 

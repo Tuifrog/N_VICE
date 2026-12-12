@@ -451,7 +451,7 @@ impl<'a> Lower<'a> {
 // operand/mask/control-flow paths remain authoritative for unsupported ops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Scalar32Op {
-    Move, MoveImm, Not, Logic(Bin, bool, bool), Shift(Bin),
+    Move, MoveImm, Not, Logic(MaskLogic), Shift(Bin),
     Add(bool), AddImm, Sub(bool), Mul, MulImm, MinMax(u8), ShiftAdd(u8),
 }
 
@@ -460,14 +460,14 @@ impl Scalar32Op {
         use Scalar32Op::*;
         Some(match opcode {
             Operation::SMovB32 => Move, Operation::SMovkI32 => MoveImm, Operation::SNotB32 | Operation::SNotB64 => Not,
-            Operation::SAndB32 | Operation::SAndB64 => Logic(Bin::And,false,false),
-            Operation::SOrB32 | Operation::SOrB64 => Logic(Bin::Or,false,false),
-            Operation::SXorB32 | Operation::SXorB64 => Logic(Bin::Xor,false,false),
-            Operation::SAndn2B32 | Operation::SAndn2B64 => Logic(Bin::And,true,false),
-            Operation::SOrn2B32 | Operation::SOrn2B64 => Logic(Bin::Or,true,false),
-            Operation::SNandB32 | Operation::SNandB64 => Logic(Bin::And,false,true),
-            Operation::SNorB32 | Operation::SNorB64 => Logic(Bin::Or,false,true),
-            Operation::SXnorB32 | Operation::SXnorB64 => Logic(Bin::Xor,false,true),
+            Operation::SAndB32 | Operation::SAndB64 => Logic(MaskLogic::And),
+            Operation::SOrB32 | Operation::SOrB64 => Logic(MaskLogic::Or),
+            Operation::SXorB32 | Operation::SXorB64 => Logic(MaskLogic::Xor),
+            Operation::SAndn2B32 | Operation::SAndn2B64 => Logic(MaskLogic::Andn2),
+            Operation::SOrn2B32 | Operation::SOrn2B64 => Logic(MaskLogic::Orn2),
+            Operation::SNandB32 | Operation::SNandB64 => Logic(MaskLogic::Nand),
+            Operation::SNorB32 | Operation::SNorB64 => Logic(MaskLogic::Nor),
+            Operation::SXnorB32 | Operation::SXnorB64 => Logic(MaskLogic::Xnor),
             Operation::SLshlB32 => Shift(Bin::Shl), Operation::SLshrB32 => Shift(Bin::LShr),
             Operation::SAshrI32 => Shift(Bin::AShr),
             Operation::SAddU32 => Add(false), Operation::SAddI32 => Add(true),
@@ -500,11 +500,8 @@ impl Scalar32Op {
                 let r = e.bin(Bin::Xor,a,ones);
                 (r,nonzero(e,r))
             }
-            Logic(op,invert_rhs,invert_result) => {
-                let mut b = rhs();
-                if invert_rhs { let ones = e.word(u32::MAX); b = e.bin(Bin::Xor,b,ones); }
-                let mut r = e.bin(op,a,b);
-                if invert_result { let ones = e.word(u32::MAX); r = e.bin(Bin::Xor,r,ones); }
+            Logic(op) => {
+                let r = op.binary(&mut WordMask(e),a,rhs()).expect("binary word logic");
                 (r,nonzero(e,r))
             }
             Shift(op) => {
@@ -587,6 +584,17 @@ fn carry32<E: Scalar32Emitter>(e: &mut E, add: bool, a: E::Word, b: E::Word,
         result = e.bin(op, result, incoming);
     }
     (result, carry)
+}
+
+struct WordMask<'e,E>(&'e mut E);
+impl<E:Scalar32Emitter> MaskBackend for WordMask<'_,E> {
+    type Word=E::Word;
+    fn and(&mut self,a:E::Word,b:E::Word)->E::Word { self.0.bin(Bin::And,a,b) }
+    fn or(&mut self,a:E::Word,b:E::Word)->E::Word { self.0.bin(Bin::Or,a,b) }
+    fn xor(&mut self,a:E::Word,b:E::Word)->E::Word { self.0.bin(Bin::Xor,a,b) }
+    fn not(&mut self,a:E::Word)->E::Word {
+        let ones=self.0.word(u32::MAX); self.0.bin(Bin::Xor,a,ones)
+    }
 }
 
 struct Scalar32Dxil<'m> {

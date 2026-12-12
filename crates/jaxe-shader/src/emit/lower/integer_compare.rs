@@ -544,10 +544,10 @@ impl<'a> Lower<'a> {
 fn vector32_recipe(opcode:Operation)->Option<(Scalar32Op,bool)> {
     use Scalar32Op::*;
     Some(match opcode {
-        Operation::VAndB32=>(Logic(Bin::And,false,false),false),
-        Operation::VOrB32=>(Logic(Bin::Or,false,false),false),
-        Operation::VXorB32=>(Logic(Bin::Xor,false,false),false),
-        Operation::VXnorB32=>(Logic(Bin::Xor,false,true),false),
+        Operation::VAndB32=>(Logic(MaskLogic::And),false),
+        Operation::VOrB32=>(Logic(MaskLogic::Or),false),
+        Operation::VXorB32=>(Logic(MaskLogic::Xor),false),
+        Operation::VXnorB32=>(Logic(MaskLogic::Xnor),false),
         Operation::VNotB32=>(Not,false),
         Operation::VAddNcU32=>(Add(false),false),
         Operation::VSubNcU32=>(Sub(false),false),

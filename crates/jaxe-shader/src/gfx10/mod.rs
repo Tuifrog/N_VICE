@@ -19,7 +19,7 @@ mod opcodes;
 mod operation;
 pub(crate) use operation::Operation;
 mod semantics;
-pub(crate) use semantics::{Comparison, CompareSource, CompareType, ExecWrite, MaskLogic, Relation};
+pub(crate) use semantics::{Comparison, CompareSource, CompareType, ExecWrite, MaskBackend, MaskLogic, Relation};
 mod sp3;
 
 pub use fields::{Cache, Dpp, Fields, NULL, Operand, Sdwa, Valu};
@@ -220,19 +220,8 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
             0x3F => (Encoding::Vop1, (w >> 9) & 0xFF, 1 + extra),
             0x3E => (Encoding::Vopc, (w >> 17) & 0xFF, 1 + extra),
             op => {
-                let mk_ak = name(Encoding::Vop2, op as u16).is_some_and(|n| {
-                    matches!(
-                        n,
-                        "v_madmk_f32"
-                            | "v_madak_f32"
-                            | "v_fmamk_f32"
-                            | "v_fmaak_f32"
-                            | "v_madmk_f16"
-                            | "v_madak_f16"
-                            | "v_fmamk_f16"
-                            | "v_fmaak_f16"
-                    )
-                });
+                let mk_ak = matches!(operation(Encoding::Vop2, op as u16),
+                    Operation::VMadmkF32 | Operation::VMadakF32 | Operation::VFmamkF32 | Operation::VFmaakF32 | Operation::VFmamkF16 | Operation::VFmaakF16);
                 (Encoding::Vop2, op, 1 + extra.max(usize::from(mk_ak)))
             }
         }
@@ -248,7 +237,7 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
             0x17F => (Encoding::Sopp, (w >> 16) & 0x7F, 1),
             _ if w >> 28 == 0b1011 => {
                 let op = (w >> 23) & 0x1F;
-                let imm32 = name(Encoding::Sopk, op as u16) == Some("s_setreg_imm32_b32");
+                let imm32 = operation(Encoding::Sopk, op as u16) == Operation::SSetregImm32B32;
                 (Encoding::Sopk, op, 1 + usize::from(imm32))
             }
             _ => (

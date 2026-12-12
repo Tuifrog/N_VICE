@@ -13,7 +13,7 @@ use super::bitcode::{Attr, Bin, Cast, Rmw, Term, V, pred};
 use super::container::SigElement;
 use super::shader::{Shader, flags};
 use crate::ShaderError;
-use crate::gfx10::{CompareSource, CompareType, Comparison, Dpp, Fields, NULL, Operand, Operation, Relation};
+use crate::gfx10::{CompareSource, CompareType, Comparison, Dpp, Fields, MaskBackend, MaskLogic, NULL, Operand, Operation, Relation};
 use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
 use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usage, UsedResource};

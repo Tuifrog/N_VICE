@@ -28,7 +28,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::ShaderError;
-use crate::gfx10::{CompareSource, CompareType, ExecWrite, Fields, MaskLogic, NULL, Operand, Operation, Relation};
+use crate::gfx10::{CompareSource, CompareType, ExecWrite, Fields, MaskBackend, MaskLogic, NULL, Operand, Operation, Relation};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, VCC, Value};
 
 /// A per-lane boolean: a node of [`Bools`]. Equal functions are equal nodes.
@@ -1469,41 +1469,7 @@ impl<'a> Lanes<'a> {
     }
 
     fn combine(&mut self, f: MaskLogic, a: Bool, c: Bool) -> Option<Bool> {
-        let b = &mut self.b;
-        Some(match f {
-            MaskLogic::And => b.and(a, c),
-            MaskLogic::Or => b.or(a, c),
-            MaskLogic::Xor => b.xor(a, c),
-            MaskLogic::Andn2 => {
-                let nc = b.not(c);
-                b.and(a, nc)
-            }
-            MaskLogic::Orn2 => {
-                let nc = b.not(c);
-                b.or(a, nc)
-            }
-            MaskLogic::Andn1 => {
-                let na = b.not(a);
-                b.and(na, c)
-            }
-            MaskLogic::Orn1 => {
-                let na = b.not(a);
-                b.or(na, c)
-            }
-            MaskLogic::Nand => {
-                let r = b.and(a, c);
-                b.not(r)
-            }
-            MaskLogic::Nor => {
-                let r = b.or(a, c);
-                b.not(r)
-            }
-            MaskLogic::Xnor => {
-                let r = b.xor(a, c);
-                b.not(r)
-            }
-            _ => return None,
-        })
+        f.binary(&mut self.b,a,c)
     }
 
     /// Records the masks `inst` defines; `exec` is EXEC there, if known.
@@ -1752,4 +1718,12 @@ fn check_reducible(p: &Program, order: &[usize], index: &[usize]) -> Result<(), 
         }),
         None => Ok(()),
     }
+}
+
+impl MaskBackend for Bools {
+    type Word=Bool;
+    fn and(&mut self,a:Bool,b:Bool)->Bool { Bools::and(self,a,b) }
+    fn or(&mut self,a:Bool,b:Bool)->Bool { Bools::or(self,a,b) }
+    fn xor(&mut self,a:Bool,b:Bool)->Bool { Bools::xor(self,a,b) }
+    fn not(&mut self,a:Bool)->Bool { Bools::not(self,a) }
 }

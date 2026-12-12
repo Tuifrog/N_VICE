@@ -11,6 +11,8 @@ macro_rules! define_operations {
                 match self { Self::Unknown => None, $(Self::$variant => Some($mnemonic)),+ }
             }
             #[cfg(test)]
+            pub(crate) const ALL: &'static [Self] = &[$(Self::$variant),+];
+            #[cfg(test)]
             pub(crate) fn from_mnemonic(name: &str) -> Self {
                 match name { $($mnemonic => Self::$variant,)+ _ => Self::Unknown }
             }
