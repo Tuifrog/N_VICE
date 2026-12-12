@@ -436,3 +436,43 @@ mod logic_tests {
         }}
     }
 }
+
+
+/// Scalar M0-relative moves. Width is in register dwords. In the split
+/// form the two unsigned indices occupy different ten-bit M0 fields.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub(crate) struct ScalarRelativeMove {
+    pub(crate) words:u8,
+    source:bool,
+    destination:bool,
+    split:bool,
+}
+
+impl Operation {
+    pub(crate) const fn scalar_relative_move(self)->Option<ScalarRelativeMove> {
+        let (words,source,destination,split)=match self {
+            Self::SMovrelsB32=>(1,true,false,false),
+            Self::SMovrelsB64=>(2,true,false,false),
+            Self::SMovreldB32=>(1,false,true,false),
+            Self::SMovreldB64=>(2,false,true,false),
+            Self::SMovrelsd2B32=>(1,true,true,true),
+            _=>return None,
+        };
+        Some(ScalarRelativeMove{words,source,destination,split})
+    }
+}
+impl ScalarRelativeMove {
+    /// Resolve a proven M0 value. Only ordinary SGPRs (s0..s105) are
+    /// admitted here; special register aliases need separate semantics.
+    /// The ISA requires an even M0 index for the 64-bit variants.
+    pub(crate) fn resolve(self,src:u8,dst:u8,m0:u32)->Option<(u8,u8)> {
+        if self.words==2 && m0&1!=0 {return None;}
+        let source_index=if self.source {if self.split {m0&1023}else{m0}}else{0};
+        let destination_index=if self.destination {if self.split {(m0>>16)&1023}else{m0}}else{0};
+        let source=u32::from(src).checked_add(source_index)?;
+        let destination=u32::from(dst).checked_add(destination_index)?;
+        let last=106-u32::from(self.words);
+        if source>last||destination>last{return None;}
+        Some((source as u8,destination as u8))
+    }
+}

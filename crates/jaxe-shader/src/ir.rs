@@ -149,6 +149,7 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
     }
     leaders.sort_unstable();
     leaders.dedup();
+    resolve_scalar_relative_moves(&mut list,&leaders,wave64,lanes,vgprs);
     let parked = unspill(&mut list, &leaders, wave64, lanes, vgprs);
     let block_at = |offset: usize| {
         leaders
@@ -224,6 +225,62 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
     split_irreducible(&mut blocks)?;
 
     Ok(rename(blocks, wave64, vgprs))
+}
+
+/// Normalize a relative scalar move to an ordinary scalar copy only when
+/// M0 is proven constant on the current basic block. This happens before
+/// register renaming, resource tracing, and unspill, so all of those passes
+/// see the actual register dwords rather than an over-approximated array.
+/// Unknown values, special registers and invalid pair offsets remain
+/// explicit unsupported instructions. Never reuse a fact across a leader.
+fn resolve_scalar_relative_moves(
+    list:&mut [Instruction],leaders:&[usize],wave64:bool,lanes:u8,vgprs:u16,
+) {
+    let mut known:Option<u32>=None;
+    for inst in list {
+        if leaders.binary_search(&inst.offset).is_ok(){known=None;}
+        if let Some(relative)=inst.operation().scalar_relative_move() {
+            if let (Some(m0),Fields::Sop{
+                dst:Some(Operand::Scalar{code:dst,..}),src,..})=(known,inst.fields(wave64))
+                && let [Operand::Scalar{code:src,..}]=src.as_slice()
+                && let Some((src,dst))=relative.resolve(*src,dst,m0)
+            {
+                let opcode=if relative.words==2 {4u16}else{3u16};
+                // SOP1 remains one dword. Keep the original byte offset,
+                // and use the normal MOV opcode/encoding for all analyses.
+                inst.opcode=opcode;
+                inst.words[0]=0xbe80_0000|(u32::from(dst)<<16)|(u32::from(opcode)<<8)|u32::from(src);
+            }else{
+                known=None;
+            }
+            continue;
+        }
+        let op=inst.operation();
+        if op==Operation::SMovB32 {
+            if let Fields::Sop{dst:Some(Operand::Scalar{code:M0,..}),src,..}=inst.fields(wave64) {
+                known=match src.as_slice() {
+                    [Operand::Const(code)]=>crate::resource::inline(*code),
+                    [Operand::Literal(value)]=>Some(*value),
+                    _=>None,
+                };
+                continue;
+            }
+        }
+        if op==Operation::SMovkI32 {
+            if let Fields::Sop{dst:Some(Operand::Scalar{code:M0,..}),imm:Some(value),..}=inst.fields(wave64) {
+                known=Some(i32::from(value as i16) as u32);
+                continue;
+            }
+        }
+        if known.is_some() {
+            // Any instruction with unknown effects or writing M0 kills
+            // the fact, including vector-to-scalar operations.
+            let preserves=inst.name().is_some_and(|name|
+                effects(inst,&inst.fields(wave64),name,lanes,vgprs)
+                    .is_ok_and(|effect|effect.is_none_or(|(_,writes)|!writes.contains(&Reg::S(M0)))));
+            if !preserves {known=None;}
+        }
+    }
 }
 
 /// Scalar registers the compiler parked in lanes of a VGPR, as scalar moves.
@@ -1716,7 +1773,7 @@ fn effects(
     );
     match fields {
         Fields::Sop { dst, src, .. } => {
-            if matches!(opcode, Operation::SMovreldB32 | Operation::SMovreldB64 | Operation::SMovrelsB32 | Operation::SMovrelsB64 | Operation::SMovrelsd2B32)
+            if opcode.scalar_relative_move().is_some()
                 || matches!(opcode, Operation::SSubvectorLoopBegin | Operation::SSubvectorLoopEnd)
                 || matches!(opcode, Operation::SCallB64 | Operation::SRfeB64)
             {
@@ -2048,6 +2105,47 @@ mod nte2_scalar_ssa_regression_tests {
                 for k in 0..width { assert!(i.read(Reg::S(6+k)).is_some(),"source"); }
             }
         }
+    }
+
+    #[test]
+    fn constant_relative_scalar_moves_normalize_before_ssa() {
+        let cases=[
+            (0x2e,10,7,5,17,5,1),
+            (0x2f,10,6,4,16,4,2),
+            (0x30,10,7,5,7,15,1),
+            (0x31,10,6,4,6,14,2),
+            (0x49,(20<<16)|10,7,5,17,25,1),
+        ];
+        for (op,m0,src,dst,actual_src,actual_dst,width) in cases {
+            let words=[0xbefc_03ffu32,m0,0xbe80_0000|(dst<<16)|(op<<8)|src,0xbf81_0000];
+            let code:Vec<u8>=words.into_iter().flat_map(u32::to_le_bytes).collect();
+            let p=build(&code,false,16).expect("constant relative move");
+            let i=p.blocks.iter().flat_map(|b|b.insts.iter()).find(|i|i.machine.offset==8).unwrap();
+            assert_eq!(i.machine.operation(),if width==2 {Operation::SMovB64}else{Operation::SMovB32});
+            for k in 0..width {
+                assert!(i.read(Reg::S(actual_src+k)).is_some());
+                assert!(i.write(Reg::S(actual_dst+k)).is_some());
+            }
+            assert_eq!(i.reads.len(),usize::from(width));
+            assert_eq!(i.writes.len(),usize::from(width));
+            assert!(i.write(Reg::Scc).is_none());
+        }
+    }
+
+    #[test]
+    fn relative_scalar_moves_reject_unproven_or_invalid_indices() {
+        let movrel=0xbe85_2e07u32;
+        let movrel64=0xbe84_2f06u32;
+        let check=|words:&[u32]|{
+            let code:Vec<u8>=words.iter().copied().flat_map(u32::to_le_bytes).collect();
+            assert!(matches!(build(&code,false,16),Err(ShaderError::Unsupported{..})));
+        };
+        check(&[movrel,0xbf81_0000]); // no M0 proof
+        check(&[0xbefc_038a,0xbefc_0301,movrel,0xbf81_0000]); // dynamic overwrite
+        check(&[0xbefc_03ff,u32::MAX,movrel,0xbf81_0000]); // overflow
+        check(&[0xbefc_038b,movrel64,0xbf81_0000]); // odd pair index
+        check(&[0xbefc_03ff,100,movrel,0xbf81_0000]); // outside SGPR bank
+        check(&[0xbefc_038a,0xbf82_0000,movrel,0xbf81_0000]); // new block
     }
 
     #[test]
