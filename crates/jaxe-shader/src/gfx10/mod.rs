@@ -288,10 +288,6 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
     })
 }
 
-fn name(encoding: Encoding, opcode: u16) -> Option<&'static str> {
-    operation(encoding, opcode).mnemonic()
-}
-
 fn operation(encoding: Encoding, opcode: u16) -> Operation {
     use opcodes as t;
     let (table, op) = match encoding {

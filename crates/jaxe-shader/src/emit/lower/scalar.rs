@@ -299,13 +299,10 @@ impl<'a> Lower<'a> {
             }
             Operation::SPackLlB32B16 | Operation::SPackLhB32B16 | Operation::SPackHhB32B16 => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let shift = self.s.m.i32(16);
-                let mask = self.s.m.i32(0xffff);
-                let a = if opcode == Operation::SPackHhB32B16 { self.s.m.bin(c, Bin::LShr, a, shift) } else { a };
-                let a = self.s.m.bin(c, Bin::And, a, mask);
-                let b = if opcode == Operation::SPackLlB32B16 { self.s.m.bin(c, Bin::Shl, b, shift) }
-                    else { let high = self.s.m.i32(0xffff0000); self.s.m.bin(c, Bin::And, b, high) };
-                (self.s.m.bin(c, Bin::Or, a, b), None)
+                let r=pack_scalar16(&mut Scalar32Dxil { module: &mut self.s.m, block: c },
+                    opcode==Operation::SPackHhB32B16,
+                    opcode!=Operation::SPackLlB32B16,a,b);
+                (r,None)
             }
             Operation::SCselectB32 => {
                 let cond = self.scc_in(inst)?;
@@ -501,7 +498,7 @@ impl Scalar32Op {
                 (r,nonzero(e,r))
             }
             Logic(op) => {
-                let r = op.binary(&mut WordMask(e),a,rhs()).expect("binary word logic");
+                let r = op.binary(&mut WordMask(&mut *e),a,rhs()).expect("binary word logic");
                 (r,nonzero(e,r))
             }
             Shift(op) => {
@@ -584,6 +581,20 @@ fn carry32<E: Scalar32Emitter>(e: &mut E, add: bool, a: E::Word, b: E::Word,
         result = e.bin(op, result, incoming);
     }
     (result, carry)
+}
+
+/// Pack the chosen half of S0 into D[15:0], and of S1 into D[31:16].
+/// No SCC output: this is a pure word operation.
+fn pack_scalar16<E:Scalar32Emitter>(e:&mut E,high_a:bool,high_b:bool,a:E::Word,b:E::Word)->E::Word {
+    let shift=e.word(16);
+    let mask=e.word(0xffff);
+    let a=if high_a { e.bin(Bin::LShr,a,shift) } else { a };
+    let a=e.bin(Bin::And,a,mask);
+    let b=if high_b {
+        let mask=e.word(0xffff0000);
+        e.bin(Bin::And,b,mask)
+    } else { e.bin(Bin::Shl,b,shift) };
+    e.bin(Bin::Or,a,b)
 }
 
 struct WordMask<'e,E>(&'e mut E);
@@ -761,6 +772,22 @@ mod nte2_scalar_production_tests {
         ];
         for (wide, narrow) in cases {
             assert_eq!(Scalar32Op::decode(wide), Scalar32Op::decode(narrow));
+        }
+    }
+
+    #[test]
+    fn scalar_pack_reference_preserves_operand_and_half_order() {
+        let mut seed=0x6a09e667f3bcc909u64;
+        for _ in 0..4096 {
+            seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let a=seed as u32;
+            let b=(seed>>32) as u32;
+            assert_eq!(pack_scalar16(&mut Cpu,false,false,a,b),
+                (a&0xffff)|((b&0xffff)<<16));
+            assert_eq!(pack_scalar16(&mut Cpu,false,true,a,b),
+                (a&0xffff)|(b&0xffff0000));
+            assert_eq!(pack_scalar16(&mut Cpu,true,true,a,b),
+                (a>>16)|(b&0xffff0000));
         }
     }
 

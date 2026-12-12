@@ -2022,3 +2022,55 @@ fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
     }
     Ok(())
 }
+
+
+#[cfg(test)]
+mod nte2_scalar_ssa_regression_tests {
+    use super::*;
+
+    fn decoded(word:u32)->Program {
+        let code:Vec<u8>=[word,0xbf81_0000u32].into_iter().flat_map(u32::to_le_bytes).collect();
+        build(&code,false,16).expect("valid scalar instruction")
+    }
+
+    #[test]
+    fn conditional_moves_read_old_destination_and_scc() {
+        for (word,op,width) in [
+            (0xbe84_0506,Operation::SCmovB32,1u8),
+            (0xbe84_0606,Operation::SCmovB64,2),
+            (0xb104_ff80,Operation::SCmovkI32,1),
+        ] {
+            let p=decoded(word);
+            let i=p.blocks.iter().flat_map(|b|b.insts.iter())
+                .find(|i|i.machine.operation()==op).expect("conditional move");
+            assert!(i.read(Reg::Scc).is_some());
+            assert!(i.write(Reg::Scc).is_none());
+            for k in 0..width {
+                assert!(i.read(Reg::S(4+k)).is_some(),"old destination");
+                assert!(i.write(Reg::S(4+k)).is_some(),"new destination");
+            }
+            if op!=Operation::SCmovkI32 {
+                for k in 0..width { assert!(i.read(Reg::S(6+k)).is_some(),"source"); }
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_pack_and_reverse_do_not_define_scc() {
+        for (word,op,width) in [
+            (0x8000_0000u32|(0x32<<23)|(4<<16)|(7<<8)|6,Operation::SPackLlB32B16,1u8),
+            (0x8000_0000u32|(0x33<<23)|(4<<16)|(7<<8)|6,Operation::SPackLhB32B16,1),
+            (0x8000_0000u32|(0x34<<23)|(4<<16)|(7<<8)|6,Operation::SPackHhB32B16,1),
+            (0xbe84_0c06,Operation::SBrevB64,2),
+        ] {
+            let p=decoded(word);
+            let i=p.blocks.iter().flat_map(|b|b.insts.iter())
+                .find(|i|i.machine.operation()==op).expect("scalar opcode");
+            assert!(i.read(Reg::Scc).is_none());
+            assert!(i.write(Reg::Scc).is_none());
+            for k in 0..width { assert!(i.write(Reg::S(4+k)).is_some()); }
+            assert!(i.read(Reg::S(6)).is_some());
+            assert!(i.read(Reg::S(7)).is_some());
+        }
+    }
+}
