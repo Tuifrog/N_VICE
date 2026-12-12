@@ -86,3 +86,116 @@ impl IntegerRecipe {
         }
     }
 }
+
+
+/// Extract a field with masked offset and saturating width. No generated
+/// LLVM shift has an out-of-range count, including width 0 or >= 32.
+fn extract_word<E:Scalar32Emitter>(e:&mut E,a:E::Word,off:E::Word,width:E::Word,signed:bool)->E::Word {
+    let k31=e.word(31); let k32=e.word(32);
+    let zero=e.word(0); let one=e.word(1); let ones=e.word(u32::MAX);
+    let off=e.bin(Bin::And,off,k31);
+    let shifted=e.bin(if signed {Bin::AShr}else{Bin::LShr},a,off);
+    let full=e.cmp(pred::IUGE,width,k32);
+    let w=e.bin(Bin::And,width,k31);
+    let mask=e.bin(Bin::Shl,one,w);
+    let mask=e.bin(Bin::Sub,mask,one);
+    let mask=e.select(full,ones,mask);
+    let result=e.bin(Bin::And,shifted,mask);
+    if !signed {return result;}
+    let left=e.bin(Bin::Sub,k32,w);
+    let left=e.bin(Bin::And,left,k31);
+    let t=e.bin(Bin::Shl,result,left);
+    let t=e.bin(Bin::AShr,t,left);
+    let is0=e.cmp(pred::EQ,w,zero);
+    let keep=e.or_condition(full,is0);
+    e.select(keep,result,t)
+}
+
+/// PERM uses src1 as the low dword. Selectors 0..7 pick bytes;
+/// 8..11 replicate sign bits 15/31; 12 is zero; 13..255 are 0xff.
+/// Constant and dynamic selectors share the same semantics while retaining
+/// the compact static path for literal selectors.
+fn permute_word<E:Scalar32Emitter>(e:&mut E,a:E::Word,b:E::Word,selector:Result<u32,E::Word>)->E::Word {
+    let zero=e.word(0); let ff=e.word(255); let mut result=zero;
+    if let Ok(sel)=selector {
+        for i in 0..4u32 {
+            let pick=(sel>>(8*i))&255;
+            let byte=match pick {
+                0..=7=>{
+                    let word=if pick<4 {b}else{a};
+                    let shift=e.word((pick&3)*8);
+                    let x=e.bin(Bin::LShr,word,shift);
+                    e.bin(Bin::And,x,ff)
+                }
+                8..=11=>{
+                    let word=if pick<10 {b}else{a};
+                    let left=e.word(if pick&1==0 {16}else{0});
+                    let x=e.bin(Bin::Shl,word,left);
+                    let k31=e.word(31);
+                    let x=e.bin(Bin::AShr,x,k31);
+                    e.bin(Bin::And,x,ff)
+                }
+                12=>continue,
+                _=>ff,
+            };
+            let at=e.word(8*i);
+            let byte=e.bin(Bin::Shl,byte,at);
+            result=e.bin(Bin::Or,result,byte);
+        }
+        return result;
+    }
+    let sv=selector.err().expect("dynamic selector");
+    let four=e.word(4); let three=e.word(3); let two=e.word(2);
+    let one=e.word(1); let k16=e.word(16); let k31=e.word(31);
+    let k8=e.word(8); let k12=e.word(12);
+    for i in 0..4u32 {
+        let at=e.word(8*i);
+        let sel=e.bin(Bin::LShr,sv,at);
+        let sel=e.bin(Bin::And,sel,ff);
+        let high=e.bin(Bin::And,sel,four);
+        let high=e.cmp(pred::NE,high,zero);
+        let word=e.select(high,a,b);
+        let index=e.bin(Bin::And,sel,three);
+        let bits=e.bin(Bin::Shl,index,three);
+        let x=e.bin(Bin::LShr,word,bits);
+        let byte=e.bin(Bin::And,x,ff);
+        // Instead of four independent sign tests, bit 1 picks the
+        // source dword and bit 0 picks its sign bit (15 versus 31).
+        let high=e.bin(Bin::And,sel,two);
+        let high=e.cmp(pred::NE,high,zero);
+        let sign_word=e.select(high,a,b);
+        let low_bit=e.bin(Bin::And,sel,one);
+        let inverted=e.bin(Bin::Xor,low_bit,one);
+        let left=e.bin(Bin::Mul,inverted,k16);
+        let sign=e.bin(Bin::Shl,sign_word,left);
+        let sign=e.bin(Bin::AShr,sign,k31);
+        let sign=e.bin(Bin::And,sign,ff);
+        let is_sign=e.cmp(pred::IUGE,sel,k8);
+        let byte=e.select(is_sign,sign,byte);
+        let is12=e.cmp(pred::EQ,sel,k12);
+        let byte=e.select(is12,zero,byte);
+        let above=e.cmp(pred::IUGT,sel,k12);
+        let byte=e.select(above,ff,byte);
+        let byte=e.bin(Bin::Shl,byte,at);
+        result=e.bin(Bin::Or,result,byte);
+    }
+    result
+}
+
+/// Integer comparison predicates are shared across scalar and vector
+/// instruction families. The caller handles constant and mask outcomes.
+fn integer_predicate(relation:Relation,signed:bool)->Option<u8> {
+    Some(match relation {
+        Relation::Eq=>pred::EQ,
+        Relation::Ne|Relation::Lg=>pred::NE,
+        Relation::Lt if signed=>pred::SLT,
+        Relation::Le if signed=>pred::SLE,
+        Relation::Gt if signed=>pred::SGT,
+        Relation::Ge if signed=>pred::SGE,
+        Relation::Lt=>pred::IULT,
+        Relation::Le=>pred::IULE,
+        Relation::Gt=>pred::IUGT,
+        Relation::Ge=>pred::IUGE,
+        _=>return None,
+    })
+}

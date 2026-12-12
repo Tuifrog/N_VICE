@@ -46,90 +46,18 @@ impl<'a> Lower<'a> {
                 self.s.m.bin(c, Bin::Add, n, b)
             }
             Operation::VPermB32 => {
-                // Byte i of the result is byte S of {src0, src1} (src1 the
-                // low dword) for selector byte S below 8; 8-11 repeat the
-                // sign of bytes 1 and 3 of src1, then of src0; 12 is 0x00,
-                // higher 0xFF.
-                let Fields::Valu(v) = &inst.fields else {
-                    unreachable!()
+                let Fields::Valu(v)=&inst.fields else {unreachable!()};
+                let constant=match v.src.get(2) {
+                    Some(&Operand::Literal(x))=>Some(x),
+                    Some(&Operand::Const(k))=>Some(crate::resource::inline(k).ok_or(name)?),
+                    _=>None,
                 };
-                let sel = match v.src.get(2) {
-                    Some(&Operand::Literal(x)) => x,
-                    Some(&Operand::Const(k)) => crate::resource::inline(k).ok_or(name)?,
-                    _ => {
-                        // A computed selector: each byte picked at run time.
-                        let (a, b, sv) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                        let mut r = k(self, 0);
-                        for i in 0..4u32 {
-                            let (sh, ff) = (k(self, 8 * i), k(self, 0xFF));
-                            let sel = self.s.m.bin(c, Bin::LShr, sv, sh);
-                            let sel = self.s.m.bin(c, Bin::And, sel, ff);
-                            // Select a dword and a byte within it.
-                            // Later selects handle codes 8 and above.
-                            let four = k(self, 4);
-                            let zero = k(self, 0);
-                            let high = self.s.m.bin(c, Bin::And, sel, four);
-                            let high = self.s.m.cmp(c, pred::NE, high, zero);
-                            let word = self.s.m.select(c, high, a, b);
-                            let three = k(self, 3);
-                            let index = self.s.m.bin(c, Bin::And, sel, three);
-                            let bits = self.s.m.bin(c, Bin::Shl, index, three);
-                            let x = self.s.m.bin(c, Bin::LShr, word, bits);
-                            let mut byte = self.s.m.bin(c, Bin::And, x, ff);
-                            // 8-11: the sign of bytes 1, 3 of src1, then of src0.
-                            for (n, src, bit) in [(8, b, 15), (9, b, 31), (10, a, 15), (11, a, 31)]
-                            {
-                                let left = k(self, 31 - bit);
-                                let t = self.s.m.bin(c, Bin::Shl, src, left);
-                                let k31 = k(self, 31);
-                                let t = self.s.m.bin(c, Bin::AShr, t, k31);
-                                let t = self.s.m.bin(c, Bin::And, t, ff);
-                                let kn = k(self, n);
-                                let is = self.s.m.cmp(c, pred::EQ, sel, kn);
-                                byte = self.s.m.select(c, is, t, byte);
-                            }
-                            let (k12, z) = (k(self, 12), k(self, 0));
-                            let is12 = self.s.m.cmp(c, pred::EQ, sel, k12);
-                            byte = self.s.m.select(c, is12, z, byte);
-                            let above = self.s.m.cmp(c, pred::IUGT, sel, k12);
-                            byte = self.s.m.select(c, above, ff, byte);
-                            let at = k(self, 8 * i);
-                            let byte = self.s.m.bin(c, Bin::Shl, byte, at);
-                            r = self.s.m.bin(c, Bin::Or, r, byte);
-                        }
-                        return Ok(r);
-                    }
+                let (a,b)=(s(self,0)?,s(self,1)?);
+                let selector=match constant {
+                    Some(value)=>Ok(value),
+                    None=>Err(s(self,2)?),
                 };
-                let (a, b) = (s(self, 0)?, s(self, 1)?);
-                let mut r = k(self, 0);
-                for i in 0..4 {
-                    let pick = sel >> (8 * i) & 0xFF;
-                    let byte = match pick {
-                        0..=7 => {
-                            let (src, n) = if pick < 4 { (b, pick) } else { (a, pick - 4) };
-                            let sh = k(self, 8 * n);
-                            let t = self.s.m.bin(c, Bin::LShr, src, sh);
-                            let ff = k(self, 0xFF);
-                            self.s.m.bin(c, Bin::And, t, ff)
-                        }
-                        8..=11 => {
-                            let src = if pick < 10 { b } else { a };
-                            let bit = if pick % 2 == 0 { 15 } else { 31 };
-                            let left = k(self, 31 - bit);
-                            let t = self.s.m.bin(c, Bin::Shl, src, left);
-                            let k31 = k(self, 31);
-                            let t = self.s.m.bin(c, Bin::AShr, t, k31);
-                            let ff = k(self, 0xFF);
-                            self.s.m.bin(c, Bin::And, t, ff)
-                        }
-                        12 => continue,
-                        _ => k(self, 0xFF),
-                    };
-                    let at = k(self, 8 * i);
-                    let byte = self.s.m.bin(c, Bin::Shl, byte, at);
-                    r = self.s.m.bin(c, Bin::Or, r, byte);
-                }
-                r
+                permute_word(&mut Scalar32Dxil {module:&mut self.s.m,block:c},a,b,selector)
             }
             Operation::VCvtPkU8F32 => {
                 // src0 rounded to nearest even and saturated to a byte, into
@@ -327,19 +255,7 @@ impl<'a> Lower<'a> {
             CompareType::U64 | CompareType::I64 => {
                 let (a, b) = (self.src64(inst, 0)?, self.src64(inst, 1)?);
                 let signed = ty == CompareType::I64;
-                let p = match op {
-                    Relation::Eq => pred::EQ,
-                    Relation::Ne | Relation::Lg => pred::NE,
-                    Relation::Lt if signed => pred::SLT,
-                    Relation::Le if signed => pred::SLE,
-                    Relation::Gt if signed => pred::SGT,
-                    Relation::Ge if signed => pred::SGE,
-                    Relation::Lt => pred::IULT,
-                    Relation::Le => pred::IULE,
-                    Relation::Gt => pred::IUGT,
-                    Relation::Ge => pred::IUGE,
-                    _ => return Err("a 64-bit compare"),
-                };
+                let p=integer_predicate(op,signed).ok_or("a 64-bit compare")?;
                 self.s.m.cmp(c, p, a, b)
             }
             CompareType::U32 | CompareType::I32 | CompareType::U16 | CompareType::I16 => {
@@ -357,23 +273,11 @@ impl<'a> Lower<'a> {
                     (self.src(inst, 0)?, self.src(inst, 1)?)
                 };
                 let signed = ty == CompareType::I32 || ty == CompareType::I16;
-                let p = match op {
-                    Relation::Eq => pred::EQ,
-                    Relation::Ne | Relation::Lg => pred::NE,
-                    Relation::Lt if signed => pred::SLT,
-                    Relation::Le if signed => pred::SLE,
-                    Relation::Gt if signed => pred::SGT,
-                    Relation::Ge if signed => pred::SGE,
-                    Relation::Lt => pred::IULT,
-                    Relation::Le => pred::IULE,
-                    Relation::Gt => pred::IUGT,
-                    Relation::Ge => pred::IUGE,
-                    Relation::F | Relation::T => {
-                        self.lane(inst, Some(op == Relation::T));
-                        return Ok(());
-                    }
-                    _ => return Err("an integer compare"),
-                };
+                if matches!(op,Relation::F|Relation::T) {
+                    self.lane(inst,Some(op==Relation::T));
+                    return Ok(());
+                }
+                let p=integer_predicate(op,signed).ok_or("an integer compare")?;
                 self.s.m.cmp(c, p, a, b)
             }
             _ => return Err(inst.name()),

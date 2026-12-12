@@ -118,19 +118,7 @@ impl<'a> Lower<'a> {
                 (src32(self, 0)?, src32(self, 1)?)
             };
             let signed = ty == CompareType::I32;
-            let p = match relation {
-                Relation::Eq => pred::EQ,
-                Relation::Lg => pred::NE,
-                Relation::Gt if signed => pred::SGT,
-                Relation::Ge if signed => pred::SGE,
-                Relation::Lt if signed => pred::SLT,
-                Relation::Le if signed => pred::SLE,
-                Relation::Gt => pred::IUGT,
-                Relation::Ge => pred::IUGE,
-                Relation::Lt => pred::IULT,
-                Relation::Le => pred::IULE,
-                _ => return Err("a scalar compare"),
-            };
+            let p=integer_predicate(relation,signed).ok_or("a scalar compare")?;
             let r = self.s.m.cmp(c, p, a, b);
             self.set(scc, Val::Bit(r));
             return Ok(());
@@ -641,7 +629,9 @@ mod nte2_scalar_production_tests {
         fn cmp(&mut self,p:u8,a:u32,b:u32)->bool {
             match p {
                 pred::EQ=>a==b, pred::NE=>a!=b, pred::IULT=>a<b, pred::IUGT=>a>b,
+                pred::IULE=>a<=b,pred::IUGE=>a>=b,
                 pred::SLT=>(a as i32)<(b as i32), pred::SGT=>(a as i32)>(b as i32),
+                pred::SLE=>(a as i32)<=(b as i32),pred::SGE=>(a as i32)>=(b as i32),
                 _=>panic!("unexpected predicate"),
             }
         }
@@ -827,6 +817,77 @@ mod nte2_scalar_production_tests {
             ] {
                 let (op,arity)=IntegerRecipe::decode(opcode).unwrap();
                 assert_eq!(op.emit(&mut Cpu,a,b,(arity==3).then_some(d)),want,"{opcode:?} {a:#x} {b:#x} {d:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn extraction_matches_reference_at_every_offset_and_width() {
+        let values=[0,1,0x80000000,0x7fffffff,u32::MAX,0x12345678,0x89abcdef];
+        for a in values { for offset in 0..64u32 { for width in 0..128u32 {
+            for signed in [false,true] {
+                let shifted=if signed {((a as i32)>>(offset&31)) as u32}else{a>>(offset&31)};
+                let expected=if width==0 {0} else if width>=32 {shifted} else if signed {
+                    let shift=32-width;
+                    (((shifted<<shift)as i32)>>shift)as u32
+                } else {shifted&((1u32<<width)-1)};
+                assert_eq!(extract_word(&mut Cpu,a,offset,width,signed),expected);
+            }
+        }}}
+    }
+
+    #[test]
+    fn permute_all_selectors_and_random_words() {
+        fn reference(a:u32,b:u32,s:u32)->u32 {
+            let bytes=(u64::from(a)<<32)|u64::from(b);
+            let mut result=0;
+            for i in 0..4 {
+                let code=(s>>(8*i))&255;
+                let byte=match code {
+                    0..=7=>((bytes>>(8*code))&255)as u32,
+                    8..=11=>if bytes&(1u64<<(15+16*(code-8)))!=0 {255}else{0},
+                    12=>0,
+                    _=>255,
+                };
+                result|=byte<<(8*i);
+            }
+            result
+        }
+        let mut seed=0x9e3779b97f4a7c15u64;
+        for a in [0,1,0x80008000,0x12345678,u32::MAX] {
+            for b in [0,0x80000000,0x00008000,0x89abcdef,u32::MAX] {
+                for code in 0..=255u32 {
+                    let selector=code*0x01010101;
+                    let expected=reference(a,b,selector);
+                    assert_eq!(permute_word(&mut Cpu,a,b,Ok(selector)),expected);
+                    assert_eq!(permute_word(&mut Cpu,a,b,Err(selector)),expected);
+                }
+            }
+        }
+        for _ in 0..4096 {
+            seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let (a,b,s)=(seed as u32,(seed>>32)as u32,seed.rotate_left(19)as u32);
+            let expected=reference(a,b,s);
+            assert_eq!(permute_word(&mut Cpu,a,b,Ok(s)),expected);
+            assert_eq!(permute_word(&mut Cpu,a,b,Err(s)),expected);
+        }
+    }
+
+    #[test]
+    fn common_integer_predicates_match_native_ordering() {
+        for a in [0,1,0x7fffffff,0x80000000,u32::MAX] {
+            for b in [0,1,0x7fffffff,0x80000000,u32::MAX] {
+                for signed in [false,true] {
+                    let order=if signed {(a as i32).cmp(&(b as i32))}else{a.cmp(&b)};
+                    for (relation,expected) in [
+                        (Relation::Eq,order.is_eq()),(Relation::Ne,!order.is_eq()),
+                        (Relation::Lg,!order.is_eq()),(Relation::Lt,order.is_lt()),
+                        (Relation::Le,!order.is_gt()),(Relation::Gt,order.is_gt()),
+                        (Relation::Ge,!order.is_lt()),
+                    ] {
+                        assert_eq!(Cpu.cmp(integer_predicate(relation,signed).unwrap(),a,b),expected);
+                    }
+                }
             }
         }
     }
