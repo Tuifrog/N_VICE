@@ -550,9 +550,9 @@ fn narrow_f32_word<E:Scalar32Emitter>(e:&mut E,x:E::Word,rtz:bool)->E::Word {
         let normal = e.select(is_inf, inf, normal);
         // Denormal halves: the mantissa shifted into units of 2^-24.
         let k23 = e.word(23);
-        let e = e.bin(Bin::LShr, a, k23);
+        let exp = e.bin(Bin::LShr, a, k23);
         let k126 = e.word(126);
-        let s = e.bin(Bin::Sub, k126, e);
+        let s = e.bin(Bin::Sub, k126, exp);
         let far = e.cmp(pred::IUGT, s, k31);
         let s = e.select(far, k31, s);
         let one=e.word(1);
@@ -561,7 +561,7 @@ fn narrow_f32_word<E:Scalar32Emitter>(e:&mut E,x:E::Word,rtz:bool)->E::Word {
         let (frac, hidden, zero) = (e.word(0x7F_FFFF), e.word(0x80_0000), e.word(0));
         let mant = e.bin(Bin::And, a, frac);
         let mant = e.bin(Bin::Or, mant, hidden);
-        let f32_denormal = e.cmp(pred::EQ, e, zero);
+        let f32_denormal = e.cmp(pred::EQ, exp, zero);
         let mant = e.select(f32_denormal, zero, mant);
         let q = e.bin(Bin::LShr, mant, s);
         let den = if rtz {
@@ -690,3 +690,58 @@ fn narrow_f64_words<E:Scalar32Emitter>(e:&mut E,lo:E::Word,hi:E::Word)->E::Word 
         let r = e.select(is_sub, sub_res, r);
         e.select(is_under, under_res, r)
     }
+
+
+/// Keep the original D3D conversion semantics, including the guest's
+/// round-positive-infinity sequence (add 0.5 then floor).
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum IntFloatConversion {
+    FloatToInt {unsigned:bool, floor:bool, bias_half:bool},
+    IntToFloat {signed:bool,byte:Option<u32>},
+}
+impl IntFloatConversion {
+    fn decode(op:Operation)->Option<Self> {
+        use IntFloatConversion::*;
+        Some(match op {
+            Operation::VCvtI32F32=>FloatToInt{unsigned:false,floor:false,bias_half:false},
+            Operation::VCvtU32F32=>FloatToInt{unsigned:true,floor:false,bias_half:false},
+            Operation::VCvtFlrI32F32=>FloatToInt{unsigned:false,floor:true,bias_half:false},
+            Operation::VCvtRpiI32F32=>FloatToInt{unsigned:false,floor:true,bias_half:true},
+            Operation::VCvtF32I32=>IntToFloat{signed:true,byte:None},
+            Operation::VCvtF32U32=>IntToFloat{signed:false,byte:None},
+            Operation::VCvtF32Ubyte0=>IntToFloat{signed:false,byte:Some(0)},
+            Operation::VCvtF32Ubyte1=>IntToFloat{signed:false,byte:Some(1)},
+            Operation::VCvtF32Ubyte2=>IntToFloat{signed:false,byte:Some(2)},
+            Operation::VCvtF32Ubyte3=>IntToFloat{signed:false,byte:Some(3)},
+            _=>return None,
+        })
+    }
+    fn emit(self,l:&mut Lower<'_>,inst:&Inst,guard:Option<V>)->Result<(),Why> {
+        let c=l.cur;
+        match self {
+            Self::FloatToInt{unsigned,floor,bias_half}=>{
+                let mut a=l.fsrc(inst,0)?;
+                if bias_half {
+                    let half=l.s.m.f32(0.5f32.to_bits());
+                    a=l.s.m.bin(c,Bin::Add,a,half);
+                }
+                if floor {a=l.unary(27,a);}
+                let op=if unsigned{Cast::FpToUi}else{Cast::FpToSi};
+                let r=l.s.m.cast(c,op,a,l.s.t.i32);
+                l.write_i(inst,r,guard)
+            }
+            Self::IntToFloat{signed,byte}=>{
+                let mut a=l.src(inst,0)?;
+                if let Some(n)=byte {
+                    let shift=l.s.m.i32(8*n);
+                    let mask=l.s.m.i32(255);
+                    a=l.s.m.bin(c,Bin::LShr,a,shift);
+                    a=l.s.m.bin(c,Bin::And,a,mask);
+                }
+                let op=if signed{Cast::SiToFp}else{Cast::UiToFp};
+                let r=l.s.m.cast(c,op,a,l.s.t.f32);
+                l.write_f(inst,r,guard)
+            }
+        }
+    }
+}

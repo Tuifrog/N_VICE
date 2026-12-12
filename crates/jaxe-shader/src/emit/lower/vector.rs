@@ -233,6 +233,9 @@ impl<'a> Lower<'a> {
             let result = op.emit(&mut Float32Dxil { lower: self, inst }, a, b, third);
             return float(self, result);
         }
+        if let Some(conversion)=IntFloatConversion::decode(opcode) {
+            return conversion.emit(self,inst,guard);
+        }
         match opcode {
             Operation::VMadU64U32 => {
                 // a * b + c, c and the result 64 bits wide; the carry out
@@ -410,25 +413,6 @@ impl<'a> Lower<'a> {
                 let rf = self.as_float(r);
                 float(self, rf)
             }
-            Operation::VCvtI32F32 | Operation::VCvtU32F32 | Operation::VCvtFlrI32F32 | Operation::VCvtRpiI32F32 => {
-                let mut a = f(self, 0)?;
-                if opcode == Operation::VCvtRpiI32F32 {
-                    let h = self.s.m.f32(0.5f32.to_bits());
-                    a = self.s.m.bin(c, Bin::Add, a, h);
-                }
-                if opcode != Operation::VCvtI32F32 && opcode != Operation::VCvtU32F32 {
-                    a = self.unary(27, a);
-                }
-                // D3D's conversions saturate and give 0 for NaN, as the
-                // hardware does (checked on the RX 6700 XT and WARP).
-                let op = if opcode == Operation::VCvtU32F32 {
-                    Cast::FpToUi
-                } else {
-                    Cast::FpToSi
-                };
-                let r = self.s.m.cast(c, op, a, self.s.t.i32);
-                int(self, r)
-            }
             Operation::VPermlane16B32 | Operation::VPermlanex16B32 => {
                 // Each lane reads src0 of a lane of its own 32-lane half,
                 // picked by nibble (lane & 15) of {src2, src1}: within its
@@ -452,29 +436,6 @@ impl<'a> Lower<'a> {
                 let (lo, hi) = self.f64_pair(inst, 0)?;
                 let bits = self.f64_to_f32_bits(lo, hi);
                 let r = self.as_float(bits);
-                float(self, r)
-            }
-            Operation::VCvtF32I32 | Operation::VCvtF32U32 | Operation::VCvtF32Ubyte0 | Operation::VCvtF32Ubyte1
-            | Operation::VCvtF32Ubyte2 | Operation::VCvtF32Ubyte3 => {
-                let mut a = s(self, 0)?;
-                if let Some(n) = match opcode {
-                    Operation::VCvtF32Ubyte0 => Some(0u32),
-                    Operation::VCvtF32Ubyte1 => Some(1),
-                    Operation::VCvtF32Ubyte2 => Some(2),
-                    Operation::VCvtF32Ubyte3 => Some(3),
-                    _ => None,
-                } {
-                    let sh = self.s.m.i32(8 * n);
-                    let ff = self.s.m.i32(0xff);
-                    a = self.s.m.bin(c, Bin::LShr, a, sh);
-                    a = self.s.m.bin(c, Bin::And, a, ff);
-                }
-                let op = if opcode == Operation::VCvtF32I32 {
-                    Cast::SiToFp
-                } else {
-                    Cast::UiToFp
-                };
-                let r = self.s.m.cast(c, op, a, self.s.t.f32);
                 float(self, r)
             }
             Operation::VFmaMixF32 | Operation::VFmaMixloF16 | Operation::VFmaMixhiF16 => {
