@@ -19,7 +19,7 @@ mod opcodes;
 mod operation;
 pub(crate) use operation::Operation;
 mod semantics;
-pub(crate) use semantics::{Comparison, CompareSource, CompareType, ExecWrite, MaskBackend, MaskLogic, Relation};
+pub(crate) use semantics::{BranchSource, Comparison, CompareSource, CompareType, ExecWrite, MaskBackend, MaskLogic, Relation};
 mod sp3;
 
 pub use fields::{Cache, Dpp, Fields, NULL, Operand, Sdwa, Valu};
@@ -150,7 +150,8 @@ fn flow(inst: &Instruction, next: usize, len: usize) -> Result<Flow, ShaderError
             Operation::SEndpgm | Operation::SEndpgmSaved | Operation::SEndpgmOrderedPsDone | Operation::SCodeEnd,
         ) => Flow::Stop,
         (Encoding::Sopp, Operation::SBranch) => Flow::Jump(target()?),
-        (Encoding::Sopp, Operation::SCbranchScc0 | Operation::SCbranchScc1 | Operation::SCbranchVccz | Operation::SCbranchVccnz | Operation::SCbranchExecz | Operation::SCbranchExecnz | Operation::SCbranchCdbgsys | Operation::SCbranchCdbguser | Operation::SCbranchCdbgsysOrUser | Operation::SCbranchCdbgsysAndUser) => Flow::Branch(target()?),
+        (Encoding::Sopp, op) if op.branch_condition().is_some() => Flow::Branch(target()?),
+        (Encoding::Sopp, Operation::SCbranchCdbgsys | Operation::SCbranchCdbguser | Operation::SCbranchCdbgsysOrUser | Operation::SCbranchCdbgsysAndUser) => Flow::Branch(target()?),
         (Encoding::Sopk, Operation::SCallB64) => Flow::Branch(target()?),
         // Indirect jump; `decode` resolves the compiler's far-jump form.
         (Encoding::Sop1, Operation::SSetpcB64) => Flow::Stop,

@@ -14,7 +14,7 @@ pub(crate) struct Comparison {
     pub source: CompareSource,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MaskLogic { Mov, Not, Wqm, Cselect, And, Or, Xor, Andn2, Orn2, Andn1, Orn1, Nand, Nor, Xnor, Other }
+pub(crate) enum MaskLogic { Mov, Not, Wqm, Cmov, Cselect, And, Or, Xor, Andn2, Orn2, Andn1, Orn1, Nand, Nor, Xnor, Other }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExecWrite { None, Save, Write }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,8 +289,8 @@ impl Operation {
             Self::SBrevB32 => (MaskLogic::Other, ExecWrite::None, false),
             Self::SBrevB64 => (MaskLogic::Other, ExecWrite::None, true),
             Self::SCallB64 => (MaskLogic::Other, ExecWrite::None, true),
-            Self::SCmovB32 => (MaskLogic::Other, ExecWrite::None, false),
-            Self::SCmovB64 => (MaskLogic::Other, ExecWrite::None, true),
+            Self::SCmovB32 => (MaskLogic::Cmov, ExecWrite::None, false),
+            Self::SCmovB64 => (MaskLogic::Cmov, ExecWrite::None, true),
             Self::SCselectB32 => (MaskLogic::Cselect, ExecWrite::None, false),
             Self::SCselectB64 => (MaskLogic::Cselect, ExecWrite::None, true),
             Self::SFf0I32B32 => (MaskLogic::Other, ExecWrite::None, false),
@@ -481,5 +481,103 @@ impl ScalarRelativeMove {
         let last=106-u32::from(self.words);
         if source>last||destination>last{return None;}
         Some((source as u8,destination as u8))
+    }
+}
+
+
+/// A branch's guest predicate, independent of how the host transports a
+/// wave's vote. Zero branches negate the same underlying register test.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub(crate) enum BranchSource { Scc, Vcc, Exec }
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub(crate) struct BranchCondition {
+    pub(crate) source:BranchSource,
+    pub(crate) nonzero:bool,
+}
+impl Operation {
+    pub(crate) const fn branch_condition(self)->Option<BranchCondition> {
+        use BranchSource::*;
+        let (source,nonzero)=match self {
+            Self::SCbranchScc0=>(Scc,false),
+            Self::SCbranchScc1=>(Scc,true),
+            Self::SCbranchVccz=>(Vcc,false),
+            Self::SCbranchVccnz=>(Vcc,true),
+            Self::SCbranchExecz=>(Exec,false),
+            Self::SCbranchExecnz=>(Exec,true),
+            _=>return None,
+        };
+        Some(BranchCondition{source,nonzero})
+    }
+}
+impl BranchCondition {
+    /// A conditional branch on an empty mask or a known SCC.
+    pub(crate) fn taken(self,set:bool)->bool {self.nonzero==set}
+
+    /// When a branch consumes a per-lane predicate, true denotes an ANY
+    /// vote and false an ALL vote. An ordinary scalar SCC needs no vote.
+    pub(crate) fn wave_any(self,scc_every:Option<bool>)->Option<bool> {
+        match self.source {
+            BranchSource::Scc=>scc_every.map(|every|self.nonzero!=every),
+            BranchSource::Vcc|BranchSource::Exec=>Some(self.nonzero),
+        }
+    }
+}
+
+impl MaskOperation {
+    pub(crate) fn saves_exec(self)->bool {self.exec==ExecWrite::Save}
+    pub(crate) fn changes_exec(self)->bool {self.exec!=ExecWrite::None}
+    /// An AND-family save can never activate a lane of an empty EXEC.
+    pub(crate) fn narrows_empty_exec(self)->bool {
+        self.saves_exec()&&matches!(self.logic,MaskLogic::And|MaskLogic::Andn1|MaskLogic::Andn2)
+    }
+}
+
+#[cfg(test)]
+mod nte2_execution_semantics_tests {
+    use super::*;
+
+    #[test]
+    fn branch_polarity_and_wave_reduction_agree() {
+        for (op,source,nz) in [
+            (Operation::SCbranchScc0,BranchSource::Scc,false),
+            (Operation::SCbranchScc1,BranchSource::Scc,true),
+            (Operation::SCbranchVccz,BranchSource::Vcc,false),
+            (Operation::SCbranchVccnz,BranchSource::Vcc,true),
+            (Operation::SCbranchExecz,BranchSource::Exec,false),
+            (Operation::SCbranchExecnz,BranchSource::Exec,true),
+        ] {
+            let c=op.branch_condition().unwrap();
+            assert_eq!((c.source,c.nonzero),(source,nz));
+            for bits in 0..256u32 {
+                let some=bits!=0;
+                let all=bits==255;
+                let vote=|every:bool| {
+                    let any=c.wave_any(Some(every)).unwrap();
+                    let test=if nz {bits}else{!bits&255};
+                    if any {test!=0}else{test==255}
+                };
+                assert_eq!(vote(false),c.taken(some));
+                if source==BranchSource::Scc {
+                    assert_eq!(vote(true),c.taken(all));
+                    assert_eq!(c.wave_any(None),None);
+                }else{
+                    assert_eq!(c.wave_any(None),Some(nz));
+                }
+            }
+        }
+        assert!(Operation::SBranch.branch_condition().is_none());
+    }
+
+    #[test]
+    fn exec_save_and_write_use_distinct_old_register_semantics() {
+        for op in Operation::ALL {
+            if let Some(m)=op.mask_operation() {
+                let name=op.mnemonic().unwrap();
+                assert_eq!(m.saves_exec(),name.contains("_saveexec_"));
+                assert_eq!(m.changes_exec(),name.contains("_saveexec_")||name.contains("_wrexec_"));
+                let narrows=name.starts_with("s_and")&&name.contains("_saveexec_");
+                assert_eq!(m.narrows_empty_exec(),narrows);
+            }
+        }
     }
 }

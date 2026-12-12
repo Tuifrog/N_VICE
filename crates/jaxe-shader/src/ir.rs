@@ -16,7 +16,7 @@
 //! program's VGPR count, all read (and all written, for a destination).
 
 use crate::ShaderError;
-use crate::gfx10::{self, Fields, Flow, Instruction, Operand, Operation};
+use crate::gfx10::{self, BranchSource, Fields, Flow, Instruction, Operand, Operation};
 
 /// One register dword. Scalar codes as in [`Operand::Scalar`]: 0-105 SGPRs,
 /// 106/107 VCC, 108-123 trap temporaries, 124 M0, 126/127 EXEC. Codes from
@@ -1189,8 +1189,8 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                     for (e, r) in empty.iter_mut().zip(&inst.reads) {
                         *e = facts.0.contains(&r.1);
                     }
-                } else if none && matches!(opcode, Operation::SAndSaveexecB32 | Operation::SAndSaveexecB64 | Operation::SAndn1SaveexecB32 | Operation::SAndn1SaveexecB64 | Operation::SAndn2SaveexecB32 | Operation::SAndn2SaveexecB64 | Operation::SNandSaveexecB32 | Operation::SNandSaveexecB64 | Operation::SNorSaveexecB32 | Operation::SNorSaveexecB64 | Operation::SOrSaveexecB32 | Operation::SOrSaveexecB64 | Operation::SOrn1SaveexecB32 | Operation::SOrn1SaveexecB64 | Operation::SOrn2SaveexecB32 | Operation::SOrn2SaveexecB64 | Operation::SXnorSaveexecB32 | Operation::SXnorSaveexecB64 | Operation::SXorSaveexecB32 | Operation::SXorSaveexecB64) {
-                    let narrows=matches!(opcode, Operation::SAndSaveexecB32 | Operation::SAndSaveexecB64 | Operation::SAndn1SaveexecB32 | Operation::SAndn1SaveexecB64);
+                } else if none && opcode.mask_operation().is_some_and(|m|m.saves_exec()) {
+                    let narrows=opcode.mask_operation().is_some_and(|m|m.narrows_empty_exec());
                     for (e, w) in empty.iter_mut().zip(&inst.writes) {
                         *e = match w.0 {
                             Reg::S(_) if exec(w) => narrows,
@@ -1210,16 +1210,14 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             match block.exit {
                 Exit::Jump(t) => (true, on(t, facts).into_iter().collect()),
                 Exit::Branch { taken, not_taken } => {
-                    let decided = block.insts.last().and_then(|last| match last.machine.operation() {
-                        Operation::SCbranchExecz => empty_mask(last, &facts, EXEC).then_some(taken),
-                        Operation::SCbranchExecnz => empty_mask(last, &facts, EXEC).then_some(not_taken),
-                        Operation::SCbranchVccz => empty_mask(last, &facts, VCC).then_some(taken),
-                        Operation::SCbranchVccnz => empty_mask(last, &facts, VCC).then_some(not_taken),
-                        name @ (Operation::SCbranchScc0 | Operation::SCbranchScc1) => last
-                            .read(Reg::Scc)
-                            .and_then(|v| facts.1.get(&v))
-                            .map(|&s| if s == (name == Operation::SCbranchScc1) { taken } else { not_taken }),
-                        _ => None,
+                    let decided=block.insts.last().and_then(|last| {
+                        let cond=last.machine.operation().branch_condition()?;
+                        let set=match cond.source {
+                            BranchSource::Exec=>empty_mask(last,&facts,EXEC).then_some(false),
+                            BranchSource::Vcc=>empty_mask(last,&facts,VCC).then_some(false),
+                            BranchSource::Scc=>last.read(Reg::Scc).and_then(|v|facts.1.get(&v)).copied(),
+                        }?;
+                        Some(if cond.taken(set){taken}else{not_taken})
                     });
                     match decided {
                         Some(t) => (true, on(t, facts).into_iter().collect()),
@@ -1879,7 +1877,7 @@ fn effects(
             {
                 r.push(Reg::Scc);
             }
-            if matches!(opcode, Operation::SAndSaveexecB32 | Operation::SAndSaveexecB64 | Operation::SAndn1SaveexecB32 | Operation::SAndn1SaveexecB64 | Operation::SAndn2SaveexecB32 | Operation::SAndn2SaveexecB64 | Operation::SNandSaveexecB32 | Operation::SNandSaveexecB64 | Operation::SNorSaveexecB32 | Operation::SNorSaveexecB64 | Operation::SOrSaveexecB32 | Operation::SOrSaveexecB64 | Operation::SOrn1SaveexecB32 | Operation::SOrn1SaveexecB64 | Operation::SOrn2SaveexecB32 | Operation::SOrn2SaveexecB64 | Operation::SXnorSaveexecB32 | Operation::SXnorSaveexecB64 | Operation::SXorSaveexecB32 | Operation::SXorSaveexecB64) || matches!(opcode, Operation::SAndn1WrexecB32 | Operation::SAndn1WrexecB64 | Operation::SAndn2WrexecB32 | Operation::SAndn2WrexecB64) {
+            if opcode.mask_operation().is_some_and(|m|m.changes_exec()) {
                 r.extend(mask(EXEC));
                 w.extend(mask(EXEC));
             }
@@ -1888,9 +1886,13 @@ fn effects(
             }
         }
         Fields::Sopp { .. } => match opcode {
-            Operation::SCbranchScc0 | Operation::SCbranchScc1 => r.push(Reg::Scc),
-            Operation::SCbranchVccz | Operation::SCbranchVccnz => r.extend(mask(VCC)),
-            Operation::SCbranchExecz | Operation::SCbranchExecnz => r.extend(mask(EXEC)),
+            op if op.branch_condition().is_some() => {
+                match op.branch_condition().expect("typed branch").source {
+                    BranchSource::Scc=>r.push(Reg::Scc),
+                    BranchSource::Vcc=>r.extend(mask(VCC)),
+                    BranchSource::Exec=>r.extend(mask(EXEC)),
+                }
+            }
             Operation::SSendmsg | Operation::SSendmsghalt => r.push(Reg::S(M0)),
             Operation::SEndpgm
             | Operation::SEndpgmSaved
@@ -2266,6 +2268,28 @@ mod nte2_scalar_ssa_regression_tests {
             let words=[0x877c_ff00u32,mask,mov,0xbf81_0000];
             let code:Vec<u8>=words.into_iter().flat_map(u32::to_le_bytes).collect();
             assert!(matches!(build(&code,false,16),Err(ShaderError::Unsupported{..})));
+        }
+    }
+
+    #[test]
+    fn branch_ssa_reads_only_the_predicate_register_at_both_wave_widths() {
+        for wave64 in [false,true] {
+            for (code,source) in [(4u32,BranchSource::Scc),(5,BranchSource::Scc),
+                (6,BranchSource::Vcc),(7,BranchSource::Vcc),
+                (8,BranchSource::Exec),(9,BranchSource::Exec)] {
+                let words=[0xbf80_0001|(code<<16),0xbf81_0000,0xbf81_0000];
+                let bytes:Vec<u8>=words.into_iter().flat_map(u32::to_le_bytes).collect();
+                let p=build(&bytes,wave64,16).expect("conditional branch");
+                let i=&p.blocks[0].insts[0];
+                let expected=match source {
+                    BranchSource::Scc=>vec![Reg::Scc],
+                    BranchSource::Vcc=>(0..=u8::from(wave64)).map(|h|Reg::S(VCC+h)).collect(),
+                    BranchSource::Exec=>(0..=u8::from(wave64)).map(|h|Reg::S(EXEC+h)).collect(),
+                };
+                assert_eq!(i.reads.iter().map(|r|r.0).collect::<Vec<_>>(),expected);
+                assert!(i.writes.is_empty());
+                assert!(matches!(p.blocks[0].exit,Exit::Branch{..}));
+            }
         }
     }
 
