@@ -11,97 +11,21 @@ impl<'a> Lower<'a> {
             let (r,_)=op.emit(&mut Scalar32Dxil {module:&mut self.s.m,block:c},a,b,false);
             return Ok(r);
         }
+        if let Some(op)=VectorWordOp::decode(name) {
+            let a=s(self,0)?;
+            let b=s(self,1)?;
+            let d=if op.arity()==3 {Some(s(self,2)?)}else{None};
+            return Ok(op.emit(&mut Scalar32Dxil {module:&mut self.s.m,block:c},a,b,d));
+        }
         let k = |l: &mut Self, x: u32| l.s.m.i32(x);
         let m31 = |l: &mut Self, x: V| {
             let k31 = l.s.m.i32(31);
             l.s.m.bin(c, Bin::And, x, k31)
         };
         Ok(match name {
-            "v_lshl_add_u32" | "v_lshl_or_b32" | "v_add_lshl_u32" | "v_and_or_b32"
-            | "v_or3_b32" | "v_xad_u32" | "v_add3_u32" | "v_xor3_b32" => {
-                let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                match name {
-                    "v_lshl_add_u32" | "v_lshl_or_b32" => {
-                        let b = m31(self, b);
-                        let t = self.s.m.bin(c, Bin::Shl, a, b);
-                        let op = if name == "v_lshl_add_u32" {
-                            Bin::Add
-                        } else {
-                            Bin::Or
-                        };
-                        self.s.m.bin(c, op, t, d)
-                    }
-                    "v_add_lshl_u32" => {
-                        let t = self.s.m.bin(c, Bin::Add, a, b);
-                        let d = m31(self, d);
-                        self.s.m.bin(c, Bin::Shl, t, d)
-                    }
-                    _ => {
-                        let (o1, o2) = match name {
-                            "v_and_or_b32" => (Bin::And, Bin::Or),
-                            "v_or3_b32" => (Bin::Or, Bin::Or),
-                            "v_xad_u32" => (Bin::Xor, Bin::Add),
-                            "v_add3_u32" => (Bin::Add, Bin::Add),
-                            _ => (Bin::Xor, Bin::Xor),
-                        };
-                        let t = self.s.m.bin(c, o1, a, b);
-                        self.s.m.bin(c, o2, t, d)
-                    }
-                }
-            }
-            "v_mul_u32_u24" | "v_mul_i32_i24" => {
-                let (a, b) = (s(self, 0)?, s(self, 1)?);
-                let (sh, op) = (
-                    k(self, 8),
-                    if name == "v_mul_i32_i24" {
-                        Bin::AShr
-                    } else {
-                        Bin::LShr
-                    },
-                );
-                let a = self.s.m.bin(c, Bin::Shl, a, sh);
-                let a = self.s.m.bin(c, op, a, sh);
-                let b = self.s.m.bin(c, Bin::Shl, b, sh);
-                let b = self.s.m.bin(c, op, b, sh);
-                self.s.m.bin(c, Bin::Mul, a, b)
-            }
-            "v_bfe_u32" | "v_bfe_i32" => {
-                let (a, off, w) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let w = m31(self, w);
-                self.bfe(a, off, w, name == "v_bfe_i32")
-            }
-            "v_bfi_b32" => {
-                let (m, a, b) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let ones = k(self, u32::MAX);
-                let nm = self.s.m.bin(c, Bin::Xor, m, ones);
-                let x = self.s.m.bin(c, Bin::And, m, a);
-                let y = self.s.m.bin(c, Bin::And, nm, b);
-                self.s.m.bin(c, Bin::Or, x, y)
-            }
             "v_mul_hi_u32" | "v_mul_hi_i32" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
                 self.mul_hi(a, b, name == "v_mul_hi_i32")
-            }
-            "v_alignbit_b32" | "v_alignbyte_b32" => {
-                // The low dword of {a, b} >> shift.
-                let (a, b, sh) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let sh = if name == "v_alignbyte_b32" {
-                    let three = k(self, 3);
-                    let t = self.s.m.bin(c, Bin::And, sh, three);
-                    let k3 = k(self, 3);
-                    self.s.m.bin(c, Bin::Shl, t, k3)
-                } else {
-                    m31(self, sh)
-                };
-                let k32 = k(self, 32);
-                let lo = self.s.m.bin(c, Bin::LShr, b, sh);
-                let left = self.s.m.bin(c, Bin::Sub, k32, sh);
-                let left = m31(self, left);
-                let hi = self.s.m.bin(c, Bin::Shl, a, left);
-                let zero = k(self, 0);
-                let none = self.s.m.cmp(c, pred::EQ, sh, zero);
-                let hi = self.s.m.select(c, none, zero, hi);
-                self.s.m.bin(c, Bin::Or, lo, hi)
             }
             "v_bfrev_b32" => {
                 let a = s(self, 0)?;
@@ -114,53 +38,6 @@ impl<'a> Lower<'a> {
                     .s
                     .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, 31, &[a]);
                 self.s.m.bin(c, Bin::Add, n, b)
-            }
-            "v_mad_u32_u24" | "v_mad_i32_i24" => {
-                let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let (sh, op) = (
-                    k(self, 8),
-                    if name == "v_mad_i32_i24" {
-                        Bin::AShr
-                    } else {
-                        Bin::LShr
-                    },
-                );
-                let a = self.s.m.bin(c, Bin::Shl, a, sh);
-                let a = self.s.m.bin(c, op, a, sh);
-                let b = self.s.m.bin(c, Bin::Shl, b, sh);
-                let b = self.s.m.bin(c, op, b, sh);
-                let m = self.s.m.bin(c, Bin::Mul, a, b);
-                self.s.m.bin(c, Bin::Add, m, d)
-            }
-            "v_min3_i32" | "v_max3_i32" | "v_min3_u32" | "v_max3_u32" | "v_med3_i32"
-            | "v_med3_u32" => {
-                let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let signed = name.ends_with("i32");
-                let (lt, gt) = if signed {
-                    (pred::SLT, pred::SGT)
-                } else {
-                    (pred::IULT, pred::IUGT)
-                };
-                let pick = |l: &mut Self, p, x, y| {
-                    let t = l.s.m.cmp(c, p, x, y);
-                    l.s.m.select(c, t, x, y)
-                };
-                match &name[2..6] {
-                    "min3" => {
-                        let t = pick(self, lt, a, b);
-                        pick(self, lt, t, d)
-                    }
-                    "max3" => {
-                        let t = pick(self, gt, a, b);
-                        pick(self, gt, t, d)
-                    }
-                    _ => {
-                        let lo = pick(self, lt, a, b);
-                        let hi = pick(self, gt, a, b);
-                        let t = pick(self, lt, hi, d);
-                        pick(self, gt, lo, t)
-                    }
-                }
             }
             "v_perm_b32" => {
                 // Byte i of the result is byte S of {src0, src1} (src1 the
@@ -247,15 +124,6 @@ impl<'a> Lower<'a> {
                     r = self.s.m.bin(c, Bin::Or, r, byte);
                 }
                 r
-            }
-            "v_bfm_b32" => {
-                // ((1 << src0[4:0]) - 1) << src1[4:0]
-                let (a, b) = (s(self, 0)?, s(self, 1)?);
-                let one = k(self, 1);
-                let (a, b) = (m31(self, a), m31(self, b));
-                let m = self.s.m.bin(c, Bin::Shl, one, a);
-                let m = self.s.m.bin(c, Bin::Sub, m, one);
-                self.s.m.bin(c, Bin::Shl, m, b)
             }
             "v_cvt_pk_u8_f32" => {
                 // src0 rounded to nearest even and saturated to a byte, into
@@ -452,20 +320,7 @@ impl<'a> Lower<'a> {
             }
             "u64" | "i64" => {
                 let (a, b) = (self.src64(inst, 0)?, self.src64(inst, 1)?);
-                let signed = ty == "i64";
-                let p = match op {
-                    "eq" => pred::EQ,
-                    "ne" | "lg" => pred::NE,
-                    "lt" if signed => pred::SLT,
-                    "le" if signed => pred::SLE,
-                    "gt" if signed => pred::SGT,
-                    "ge" if signed => pred::SGE,
-                    "lt" => pred::IULT,
-                    "le" => pred::IULE,
-                    "gt" => pred::IUGT,
-                    "ge" => pred::IUGE,
-                    _ => return Err("a 64-bit compare"),
-                };
+                let p=IntRelation::decode(op).ok_or("a 64-bit compare")?.predicate(ty=="i64");
                 self.s.m.cmp(c, p, a, b)
             }
             "u32" | "i32" | "u16" | "i16" => {
@@ -482,24 +337,12 @@ impl<'a> Lower<'a> {
                 } else {
                     (self.src(inst, 0)?, self.src(inst, 1)?)
                 };
-                let signed = ty == "i32" || ty == "i16";
-                let p = match op {
-                    "eq" => pred::EQ,
-                    "ne" | "lg" => pred::NE,
-                    "lt" if signed => pred::SLT,
-                    "le" if signed => pred::SLE,
-                    "gt" if signed => pred::SGT,
-                    "ge" if signed => pred::SGE,
-                    "lt" => pred::IULT,
-                    "le" => pred::IULE,
-                    "gt" => pred::IUGT,
-                    "ge" => pred::IUGE,
-                    "f" | "t" => {
-                        self.lane(inst, Some(op == "t"));
-                        return Ok(());
-                    }
-                    _ => return Err("an integer compare"),
-                };
+                if matches!(op,"f"|"t") {
+                    self.lane(inst,Some(op=="t"));
+                    return Ok(());
+                }
+                let p=IntRelation::decode(op).ok_or("an integer compare")?
+                    .predicate(ty=="i32"||ty=="i16");
                 self.s.m.cmp(c, p, a, b)
             }
             _ => return Err(inst.name()),
@@ -561,4 +404,99 @@ fn vector32_recipe(name:&str)->Option<(Scalar32Op,bool)> {
         "v_max_i32"=>(MinMax(pred::SGT),false),
         _=>return None,
     })
+}
+
+
+// Pure word ALU, independent of lane state, operand modifiers, and register
+// writes. All accepted mnemonics use this production recipe; no second
+// implementation is retained in the legacy integer dispatch.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum VectorWordOp {
+    ShiftCombine(Bin), AddShift, Combine(Bin,Bin), Mul24(bool),
+    Mad24(bool), Extract(bool), Insert, Align(bool), Mask, Order3(bool,u8),
+}
+impl VectorWordOp {
+    fn decode(name:&str)->Option<Self> {
+        use VectorWordOp::*;
+        Some(match name {
+            "v_lshl_add_u32"=>ShiftCombine(Bin::Add),
+            "v_lshl_or_b32"=>ShiftCombine(Bin::Or),
+            "v_add_lshl_u32"=>AddShift,
+            "v_and_or_b32"=>Combine(Bin::And,Bin::Or),
+            "v_or3_b32"=>Combine(Bin::Or,Bin::Or),
+            "v_xad_u32"=>Combine(Bin::Xor,Bin::Add),
+            "v_add3_u32"=>Combine(Bin::Add,Bin::Add),
+            "v_xor3_b32"=>Combine(Bin::Xor,Bin::Xor),
+            "v_mul_u32_u24"=>Mul24(false),"v_mul_i32_i24"=>Mul24(true),
+            "v_mad_u32_u24"=>Mad24(false),"v_mad_i32_i24"=>Mad24(true),
+            "v_bfe_u32"=>Extract(false),"v_bfe_i32"=>Extract(true),
+            "v_bfi_b32"=>Insert,
+            "v_alignbit_b32"=>Align(false),"v_alignbyte_b32"=>Align(true),
+            "v_bfm_b32"=>Mask,
+            "v_min3_u32"=>Order3(false,0),"v_max3_u32"=>Order3(false,1),"v_med3_u32"=>Order3(false,2),
+            "v_min3_i32"=>Order3(true,0),"v_max3_i32"=>Order3(true,1),"v_med3_i32"=>Order3(true,2),
+            _=>return None,
+        })
+    }
+    fn arity(self)->usize {if matches!(self,Self::Mul24(_)|Self::Mask) {2}else{3}}
+    fn emit<E:Scalar32Emitter>(self,e:&mut E,a:E::Word,b:E::Word,d:Option<E::Word>)->E::Word {
+        use VectorWordOp::*;
+        let third=||d.expect("ternary word operation");
+        let mask31=|e:&mut E,x| {let k=e.word(31);e.bin(Bin::And,x,k)};
+        let pick=|e:&mut E,p,x,y|{let c=e.cmp(p,x,y);e.select(c,x,y)};
+        match self {
+            ShiftCombine(op)=>{let b=mask31(e,b);let t=e.bin(Bin::Shl,a,b);e.bin(op,t,third())}
+            AddShift=>{let t=e.bin(Bin::Add,a,b);let d=mask31(e,third());e.bin(Bin::Shl,t,d)}
+            Combine(first,second)=>{let t=e.bin(first,a,b);e.bin(second,t,third())}
+            Mul24(signed)|Mad24(signed)=>{
+                let sh=e.word(8);
+                let op=if signed {Bin::AShr}else{Bin::LShr};
+                let a=e.bin(Bin::Shl,a,sh);
+                let a=e.bin(op,a,sh);
+                let b=e.bin(Bin::Shl,b,sh);
+                let b=e.bin(op,b,sh);
+                let m=e.bin(Bin::Mul,a,b);
+                if matches!(self,Mad24(_)) {e.bin(Bin::Add,m,third())}else{m}
+            }
+            Extract(signed)=>{let w=mask31(e,third());bitfield_recipe(e,a,b,w,signed)}
+            Insert=>{
+                let ones=e.word(u32::MAX);
+                let nm=e.bin(Bin::Xor,a,ones);
+                let x=e.bin(Bin::And,a,b);
+                let y=e.bin(Bin::And,nm,third());
+                e.bin(Bin::Or,x,y)
+            }
+            Align(bytes)=>{
+                let sh=if bytes {
+                    let three=e.word(3);let t=e.bin(Bin::And,third(),three);
+                    let k3=e.word(3);e.bin(Bin::Shl,t,k3)
+                }else{mask31(e,third())};
+                let k32=e.word(32);
+                let lo=e.bin(Bin::LShr,b,sh);
+                let left=e.bin(Bin::Sub,k32,sh);
+                let left=mask31(e,left);
+                let hi=e.bin(Bin::Shl,a,left);
+                let zero=e.word(0);
+                let none=e.cmp(pred::EQ,sh,zero);
+                let hi=e.select(none,zero,hi);
+                e.bin(Bin::Or,lo,hi)
+            }
+            Mask=>{
+                let one=e.word(1);
+                let a=mask31(e,a);let b=mask31(e,b);
+                let m=e.bin(Bin::Shl,one,a);
+                let m=e.bin(Bin::Sub,m,one);
+                e.bin(Bin::Shl,m,b)
+            }
+            Order3(signed,kind)=>{
+                let (lt,gt)=if signed {(pred::SLT,pred::SGT)}else{(pred::IULT,pred::IUGT)};
+                match kind {
+                    0=>{let t=pick(e,lt,a,b);pick(e,lt,t,third())}
+                    1=>{let t=pick(e,gt,a,b);pick(e,gt,t,third())}
+                    _=>{let lo=pick(e,lt,a,b);let hi=pick(e,gt,a,b);
+                        let t=pick(e,lt,hi,third());pick(e,gt,lo,t)}
+                }
+            }
+        }
+    }
 }

@@ -118,20 +118,9 @@ impl<'a> Lower<'a> {
                 }
                 (src32(self, 0)?, src32(self, 1)?)
             };
-            let signed = op.ends_with("_i32");
-            let p = match &op[..2] {
-                "eq" => pred::EQ,
-                "lg" => pred::NE,
-                "gt" if signed => pred::SGT,
-                "ge" if signed => pred::SGE,
-                "lt" if signed => pred::SLT,
-                "le" if signed => pred::SLE,
-                "gt" => pred::IUGT,
-                "ge" => pred::IUGE,
-                "lt" => pred::IULT,
-                "le" => pred::IULE,
-                _ => return Err("a scalar compare"),
-            };
+            let (relation,ty)=op.rsplit_once('_').ok_or("a scalar compare")?;
+            let signed=ty=="i32";
+            let p=IntRelation::decode(relation).ok_or("a scalar compare")?.predicate(signed);
             let r = self.s.m.cmp(c, p, a, b);
             self.set(scc, Val::Bit(r));
             return Ok(());
@@ -413,26 +402,7 @@ impl<'a> Lower<'a> {
     /// `a + b (+ cin)` or `a - b (- cin)` with the carry (borrow) out, as the
     /// scalar and vector add-with-carry instructions set it.
     fn add_sub_carry(&mut self, c: usize, add: bool, a: V, b: V, cin: Option<V>) -> (V, V) {
-        let op = if add { Bin::Add } else { Bin::Sub };
-        let mut r = self.s.m.bin(c, op, a, b);
-        // Without a carry in: a + b wraps below a; a - b borrows when a < b.
-        let mut carry = if add {
-            self.s.m.cmp(c, pred::IULT, r, a)
-        } else {
-            self.s.m.cmp(c, pred::IULT, a, b)
-        };
-        if let Some(cin) = cin {
-            let one = self.s.m.cast(c, Cast::ZExt, cin, self.s.t.i32);
-            let t = r;
-            r = self.s.m.bin(c, op, t, one);
-            // The carry in carries on when the partial result is all ones
-            // (add) or zero (sub).
-            let edge = self.s.m.i32(if add { u32::MAX } else { 0 });
-            let at_edge = self.s.m.cmp(c, pred::EQ, t, edge);
-            let more = self.s.m.bin(c, Bin::And, cin, at_edge);
-            carry = self.s.m.bin(c, Bin::Or, carry, more);
-        }
-        (r, carry)
+        add_sub_carry_recipe(&mut Scalar32Dxil {module:&mut self.s.m,block:c},add,a,b,cin)
     }
 
     fn scc_in(&mut self, inst: &Inst) -> Result<V, Why> {
@@ -566,6 +536,8 @@ trait Scalar32Emitter {
     fn cmp(&mut self, p: u8, a: Self::Word, b: Self::Word) -> Self::Condition;
     fn select(&mut self, c: Self::Condition, a: Self::Word, b: Self::Word) -> Self::Word;
     fn or_condition(&mut self, a: Self::Condition, b: Self::Condition) -> Self::Condition;
+    fn and_condition(&mut self, a: Self::Condition, b: Self::Condition) -> Self::Condition;
+    fn condition_word(&mut self, c: Self::Condition) -> Self::Word;
 }
 
 struct Scalar32Dxil<'m> {
@@ -580,6 +552,11 @@ impl Scalar32Emitter for Scalar32Dxil<'_> {
     fn cmp(&mut self,p:u8,a:V,b:V)->V { self.module.cmp(self.block,p,a,b) }
     fn select(&mut self,c:V,a:V,b:V)->V { self.module.select(self.block,c,a,b) }
     fn or_condition(&mut self,a:V,b:V)->V { self.module.bin(self.block,Bin::Or,a,b) }
+    fn and_condition(&mut self,a:V,b:V)->V { self.module.bin(self.block,Bin::And,a,b) }
+    fn condition_word(&mut self,c:V)->V {
+        let ty=self.module.int(32);
+        self.module.cast(self.block,Cast::ZExt,c,ty)
+    }
 }
 
 #[cfg(test)]
@@ -600,13 +577,17 @@ mod nte2_scalar_production_tests {
         }
         fn cmp(&mut self,p:u8,a:u32,b:u32)->bool {
             match p {
-                pred::NE=>a!=b, pred::IULT=>a<b, pred::IUGT=>a>b,
+                pred::EQ=>a==b, pred::NE=>a!=b, pred::IULT=>a<b, pred::IUGT=>a>b,
+                pred::IULE=>a<=b,pred::IUGE=>a>=b,
                 pred::SLT=>(a as i32)<(b as i32), pred::SGT=>(a as i32)>(b as i32),
+                pred::SLE=>(a as i32)<=(b as i32),pred::SGE=>(a as i32)>=(b as i32),
                 _=>panic!("unexpected predicate"),
             }
         }
         fn select(&mut self,c:bool,a:u32,b:u32)->u32 { if c {a}else{b} }
         fn or_condition(&mut self,a:bool,b:bool)->bool { a || b }
+        fn and_condition(&mut self,a:bool,b:bool)->bool { a && b }
+        fn condition_word(&mut self,c:bool)->u32 { u32::from(c) }
     }
 
     fn verify(a:u32,b:u32) {
@@ -699,9 +680,169 @@ mod nte2_scalar_production_tests {
     }
 
     #[test]
+    fn carry_borrow_and_wide_bitfields() {
+        let mut seed=0x712fbc53d945a6e1u64;
+        let edges=[0,1,31,32,63,64,127,0x7fffffff,0x80000000,u32::MAX];
+        for a in edges { for b in edges { check_carry(a,b); } }
+        for _ in 0..4096 {
+            seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            check_carry(seed as u32,(seed>>32) as u32);
+            let a=seed as u32;
+            for off in [0,1,15,30,31,32,63,u32::MAX] {
+                for width in [0,1,8,16,31,32,33,63,127] {
+                    for signed in [false,true] {
+                        let shifted=if signed {(a as i32).wrapping_shr(off) as u32} else {a.wrapping_shr(off)};
+                        let reference=if width==0 {0}
+                            else if width>=32 {shifted}
+                            else if signed {(((shifted << (32-width)) as i32) >> (32-width)) as u32}
+                            else {shifted & ((1u32<<width)-1)};
+                        assert_eq!(bitfield_recipe(&mut Cpu,a,off,width,signed),reference);
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_carry(a:u32,b:u32) {
+        for cin in [None,Some(false),Some(true)] {
+            let bit=u64::from(cin.unwrap_or(false));
+            let sum=u64::from(a)+u64::from(b)+bit;
+            let sub=u64::from(b)+bit;
+            assert_eq!(add_sub_carry_recipe(&mut Cpu,true,a,b,cin),
+                (sum as u32,sum>u64::from(u32::MAX)));
+            assert_eq!(add_sub_carry_recipe(&mut Cpu,false,a,b,cin),
+                (u64::from(a).wrapping_sub(sub) as u32,u64::from(a)<sub));
+        }
+    }
+
+    #[test]
+    fn integer_predicates_all_relations() {
+        let edges=[0,1,0x7fff,0x8000,0xffff,0x7fffffff,0x80000000,u32::MAX];
+        for a in edges { for b in edges {
+            for signed in [false,true] {
+                let (aa,bb)=if signed {(a as i32 as i64,b as i32 as i64)} else {(i64::from(a),i64::from(b))};
+                for (name,want) in [("eq",aa==bb),("ne",aa!=bb),("lg",aa!=bb),("lt",aa<bb),("le",aa<=bb),("gt",aa>bb),("ge",aa>=bb)] {
+                    let op=IntRelation::decode(name).unwrap();
+                    assert_eq!(Cpu.cmp(op.predicate(signed),a,b),want);
+                }
+            }
+        }}
+        assert!(IntRelation::decode("f").is_none());
+        assert!(IntRelation::decode("invalid").is_none());
+    }
+
+    #[test]
+    fn composite_vector_words_match_independent_integer_reference() {
+        fn check(a:u32,b:u32,d:u32) {
+            let u24=|x:u32|x&0xffffff;
+            let i24=|x:u32|((x<<8) as i32)>>8;
+            let mut unsigned=[a,b,d];unsigned.sort();
+            let mut signed=[a as i32,b as i32,d as i32];signed.sort();
+            let wide=(u64::from(a)<<32)|u64::from(b);
+            let width=d&31;
+            let extract=if width==0 {0}else{(a>>(b&31))&((1u32<<width)-1)};
+            let sextract=if width==0 {0}else{((((a as i32)>>(b&31)) << (32-width))>>(32-width)) as u32};
+            let cases=[
+                ("v_lshl_add_u32",a.wrapping_shl(b).wrapping_add(d)),
+                ("v_lshl_or_b32",a.wrapping_shl(b)|d),
+                ("v_add_lshl_u32",a.wrapping_add(b).wrapping_shl(d)),
+                ("v_and_or_b32",(a&b)|d),("v_or3_b32",a|b|d),
+                ("v_xad_u32",(a^b).wrapping_add(d)),("v_add3_u32",a.wrapping_add(b).wrapping_add(d)),
+                ("v_xor3_b32",a^b^d),("v_mul_u32_u24",u24(a).wrapping_mul(u24(b))),
+                ("v_mul_i32_i24",i24(a).wrapping_mul(i24(b)) as u32),
+                ("v_mad_u32_u24",u24(a).wrapping_mul(u24(b)).wrapping_add(d)),
+                ("v_mad_i32_i24",(i24(a).wrapping_mul(i24(b)) as u32).wrapping_add(d)),
+                ("v_bfe_u32",extract),("v_bfe_i32",sextract),
+                ("v_bfi_b32",(a&b)|(!a&d)),
+                ("v_alignbit_b32",(wide>>(d&31)) as u32),
+                ("v_alignbyte_b32",(wide>>((d&3)*8)) as u32),
+                ("v_bfm_b32",(((1u64<<(a&31))-1)<<(b&31)) as u32),
+                ("v_min3_u32",unsigned[0]),("v_max3_u32",unsigned[2]),("v_med3_u32",unsigned[1]),
+                ("v_min3_i32",signed[0] as u32),("v_max3_i32",signed[2] as u32),("v_med3_i32",signed[1] as u32),
+            ];
+            for (name,want) in cases {
+                let op=VectorWordOp::decode(name).unwrap();
+                assert_eq!(op.emit(&mut Cpu,a,b,(op.arity()==3).then_some(d)),want,"{name}");
+            }
+        }
+        let edges=[0,1,3,8,24,31,32,63,0x7fffff,0x800000,0xffffff,0x7fffffff,0x80000000,u32::MAX];
+        for a in edges {for b in edges {for d in edges {check(a,b,d);}}}
+        let mut seed=0x5a3b8c19da7215e3u64;
+        for _ in 0..4096 {
+            seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let a=seed as u32;let b=(seed>>32) as u32;
+            seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            check(a,b,seed as u32);
+        }
+        assert!(VectorWordOp::decode("v_cvt_pk_u8_f32").is_none());
+        assert!(VectorWordOp::decode("v_mbcnt_hi_u32_b32").is_none());
+    }
+
+    #[test]
     fn unsupported_operations_remain_legacy() {
         for name in ["s_addc_u32","s_cselect_b32","s_mov_b64","s_and_saveexec_b64","s_barrier","v_add_u32"] {
             assert!(Scalar32Op::decode(name).is_none());
         }
     }
+}
+
+
+// NTE2 integer semantic recipes shared by scalar/vector instructions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IntRelation { Eq, Ne, Lt, Le, Gt, Ge }
+impl IntRelation {
+    fn decode(s:&str)->Option<Self> {
+        Some(match s {
+            "eq"=>Self::Eq, "ne"|"lg"=>Self::Ne, "lt"=>Self::Lt,
+            "le"=>Self::Le, "gt"=>Self::Gt, "ge"=>Self::Ge, _=>return None,
+        })
+    }
+    fn predicate(self,signed:bool)->u8 {
+        match (self,signed) {
+            (Self::Eq,_)=>pred::EQ,(Self::Ne,_)=>pred::NE,
+            (Self::Lt,true)=>pred::SLT,(Self::Le,true)=>pred::SLE,
+            (Self::Gt,true)=>pred::SGT,(Self::Ge,true)=>pred::SGE,
+            (Self::Lt,false)=>pred::IULT,(Self::Le,false)=>pred::IULE,
+            (Self::Gt,false)=>pred::IUGT,(Self::Ge,false)=>pred::IUGE,
+        }
+    }
+}
+
+fn add_sub_carry_recipe<E:Scalar32Emitter>(e:&mut E,add:bool,a:E::Word,b:E::Word,cin:Option<E::Condition>)
+    ->(E::Word,E::Condition)
+{
+    let op=if add {Bin::Add}else{Bin::Sub};
+    let mut r=e.bin(op,a,b);
+    let mut carry=if add {e.cmp(pred::IULT,r,a)}else{e.cmp(pred::IULT,a,b)};
+    if let Some(cin)=cin {
+        let one=e.condition_word(cin);
+        let t=r;
+        r=e.bin(op,t,one);
+        let edge=e.word(if add {u32::MAX}else{0});
+        let at_edge=e.cmp(pred::EQ,t,edge);
+        let more=e.and_condition(cin,at_edge);
+        carry=e.or_condition(carry,more);
+    }
+    (r,carry)
+}
+
+fn bitfield_recipe<E:Scalar32Emitter>(e:&mut E,a:E::Word,off:E::Word,width:E::Word,signed:bool)->E::Word {
+    let (k31,k32,zero,one,ones)=(e.word(31),e.word(32),e.word(0),e.word(1),e.word(u32::MAX));
+    let off=e.bin(Bin::And,off,k31);
+    let shift=if signed {Bin::AShr}else{Bin::LShr};
+    let shifted=e.bin(shift,a,off);
+    let full=e.cmp(pred::IUGE,width,k32);
+    let w=e.bin(Bin::And,width,k31);
+    let mask=e.bin(Bin::Shl,one,w);
+    let mask=e.bin(Bin::Sub,mask,one);
+    let mask=e.select(full,ones,mask);
+    let r=e.bin(Bin::And,shifted,mask);
+    if !signed {return r;}
+    let left=e.bin(Bin::Sub,k32,w);
+    let left=e.bin(Bin::And,left,k31);
+    let t=e.bin(Bin::Shl,r,left);
+    let t=e.bin(Bin::AShr,t,left);
+    let is0=e.cmp(pred::EQ,w,zero);
+    let keep=e.or_condition(full,is0);
+    e.select(keep,r,t)
 }
