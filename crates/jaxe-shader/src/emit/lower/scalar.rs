@@ -107,7 +107,7 @@ impl<'a> Lower<'a> {
             self.set(scc, Val::Bit(r));
             return Ok(());
         }
-        let wide = matches!(opcode, Operation::SAndB64 | Operation::SAndSaveexecB64 | Operation::SAndn1SaveexecB64 | Operation::SAndn1WrexecB64 | Operation::SAndn2B64 | Operation::SAndn2SaveexecB64 | Operation::SAndn2WrexecB64 | Operation::SBcnt0I32B64 | Operation::SBcnt1I32B64 | Operation::SBfmB64 | Operation::SBitcmp0B64 | Operation::SBitcmp1B64 | Operation::SBitset0B64 | Operation::SBitset1B64 | Operation::SBrevB64 | Operation::SCallB64 | Operation::SCmovB64 | Operation::SCselectB64 | Operation::SFf0I32B64 | Operation::SFf1I32B64 | Operation::SFlbitI32B64 | Operation::SGetpcB64 | Operation::SLshlB64 | Operation::SLshrB64 | Operation::SMovB64 | Operation::SMovreldB64 | Operation::SMovrelsB64 | Operation::SNandB64 | Operation::SNandSaveexecB64 | Operation::SNorB64 | Operation::SNorSaveexecB64 | Operation::SNotB64 | Operation::SOrB64 | Operation::SOrSaveexecB64 | Operation::SOrn1SaveexecB64 | Operation::SOrn2B64 | Operation::SOrn2SaveexecB64 | Operation::SQuadmaskB64 | Operation::SRfeB64 | Operation::SSetpcB64 | Operation::SSwappcB64 | Operation::SWqmB64 | Operation::SXnorB64 | Operation::SXnorSaveexecB64 | Operation::SXorB64 | Operation::SXorSaveexecB64) || matches!(opcode, Operation::SBfeU64 | Operation::SCmpEqU64 | Operation::SCmpLgU64) || matches!(opcode, Operation::SAshrI64 | Operation::SBfeI64 | Operation::SFlbitI32I64);
+        let wide = matches!(opcode, Operation::SAndB64 | Operation::SAndSaveexecB64 | Operation::SAndn1SaveexecB64 | Operation::SAndn1WrexecB64 | Operation::SAndn2B64 | Operation::SAndn2SaveexecB64 | Operation::SAndn2WrexecB64 | Operation::SBcnt0I32B64 | Operation::SBcnt1I32B64 | Operation::SBfmB64 | Operation::SBitcmp0B64 | Operation::SBitcmp1B64 | Operation::SBitset0B64 | Operation::SBitset1B64 | Operation::SBrevB64 | Operation::SCallB64 | Operation::SCmovB64 | Operation::SCselectB64 | Operation::SFf0I32B64 | Operation::SFf1I32B64 | Operation::SFlbitI32B64 | Operation::SGetpcB64 | Operation::SLshlB64 | Operation::SLshrB64 | Operation::SMovB64 | Operation::SMovreldB64 | Operation::SMovrelsB64 | Operation::SNandB64 | Operation::SNandSaveexecB64 | Operation::SNorB64 | Operation::SNorSaveexecB64 | Operation::SNotB64 | Operation::SOrB64 | Operation::SOrSaveexecB64 | Operation::SOrn1SaveexecB64 | Operation::SOrn2B64 | Operation::SOrn2SaveexecB64 | Operation::SQuadmaskB64 | Operation::SRfeB64 | Operation::SSetpcB64 | Operation::SSwappcB64 | Operation::SWqmB64 | Operation::SXnorB64 | Operation::SXnorSaveexecB64 | Operation::SXorB64 | Operation::SXorSaveexecB64) || matches!(opcode, Operation::SBfeU64 | Operation::SCmpEqU64 | Operation::SCmpLgU64) || matches!(opcode, Operation::SAshrI64 | Operation::SBfeI64 | Operation::SFlbitI32I64 | Operation::SBitreplicateB64B32);
         if wide {
             let hi = dst_code.and_then(|c| inst.write(Reg::S(c + 1)));
             let nonzero = |l: &mut Self, a: V, b: V| {
@@ -133,18 +133,62 @@ impl<'a> Lower<'a> {
                     self.set(scc, Val::Bit(s));
                     Ok(())
                 }
-                Operation::SFf1I32B64 => {
-                    // The lowest set bit; -1 for none (as DXIL's first bit low).
-                    let (a, b) = (half(self, 0, 0)?, half(self, 0, 1)?);
-                    let fa=BitIntrinsic::FirstLow.emit(self,a);
-                    let fb=BitIntrinsic::FirstLow.emit(self,b);
-                    let (z, k32) = (self.s.m.i32(0), self.s.m.i32(32));
-                    let fb32 = self.s.m.bin(c, Bin::Add, fb, k32);
-                    let none = self.s.m.cmp(c, pred::EQ, b, z);
-                    let fb = self.s.m.select(c, none, fb, fb32);
-                    let low = self.s.m.cmp(c, pred::NE, a, z);
-                    let r = self.s.m.select(c, low, fa, fb);
-                    self.set(lo, Val::I32(r));
+                Operation::SFf0I32B64 | Operation::SFf1I32B64
+                | Operation::SFlbitI32B64 | Operation::SFlbitI32I64 => {
+                    let (mut a,mut b)=(half(self,0,0)?,half(self,0,1)?);
+                    if opcode==Operation::SFf0I32B64 {
+                        let ones=self.s.m.i32(u32::MAX);
+                        a=self.s.m.bin(c,Bin::Xor,a,ones);
+                        b=self.s.m.bin(c,Bin::Xor,b,ones);
+                    }
+                    let from_high=matches!(opcode,Operation::SFlbitI32B64|Operation::SFlbitI32I64);
+                    let (a,b)=normalize_scan64(&mut Scalar32Dxil {module:&mut self.s.m,block:c},a,b,opcode==Operation::SFlbitI32I64);
+                    let (near,far,scan)=if from_high {(b,a,BitIntrinsic::FirstHighUnsigned)}
+                        else {(a,b,BitIntrinsic::FirstLow)};
+                    let ns=scan.emit(self,near);
+                    let fs=scan.emit(self,far);
+                    let r=combine_scan64(&mut Scalar32Dxil {module:&mut self.s.m,block:c},near,far,ns,fs);
+                    self.set(lo,Val::I32(r));
+                    Ok(())
+                }
+                Operation::SBitreplicateB64B32 => {
+                    let a=src32(self,0)?;
+                    let k16=self.s.m.i32(16);
+                    let b=self.s.m.bin(c,Bin::LShr,a,k16);
+                    let a=replicate_half_bits(&mut Scalar32Dxil {module:&mut self.s.m,block:c},a);
+                    let b=replicate_half_bits(&mut Scalar32Dxil {module:&mut self.s.m,block:c},b);
+                    self.set(lo,Val::I32(a));
+                    self.set(hi,Val::I32(b));
+                    Ok(())
+                }
+                Operation::SBitset0B64 | Operation::SBitset1B64 => {
+                    let code=dst_code.ok_or("a missing bitset destination")?;
+                    let a=self.i32_of(inst.read(Reg::S(code)).ok_or("an unread bitset destination")?)?;
+                    let b=self.i32_of(inst.read(Reg::S(code+1)).ok_or("an unread bitset destination")?)?;
+                    let index=src32(self,0)?;
+                    let (a,b)=update_pair_bit(&mut Scalar32Dxil {module:&mut self.s.m,block:c},a,b,index,opcode==Operation::SBitset1B64);
+                    self.set(lo,Val::I32(a));
+                    self.set(hi,Val::I32(b));
+                    Ok(())
+                }
+                Operation::SBfmB64 => {
+                    let (w,o)=(src32(self,0)?,src32(self,1)?);
+                    let r=self.scalar_mask64(w,o);
+                    let (a,b)=self.split64(r);
+                    self.set(lo,Val::I32(a));
+                    self.set(hi,Val::I32(b));
+                    Ok(())
+                }
+                Operation::SBfeU64 | Operation::SBfeI64 => {
+                    let (a,b)=(half(self,0,0)?,half(self,0,1)?);
+                    let control=src32(self,1)?;
+                    let x=self.join64(a,b);
+                    let r=self.scalar_extract64(x,control,opcode==Operation::SBfeI64);
+                    let (a,b)=self.split64(r);
+                    self.set(lo,Val::I32(a));
+                    self.set(hi,Val::I32(b));
+                    let flag=nonzero(self,a,b);
+                    self.set(scc,Val::Bit(flag));
                     Ok(())
                 }
                 Operation::SAndB64 | Operation::SOrB64 | Operation::SXorB64
@@ -290,10 +334,14 @@ impl<'a> Lower<'a> {
                 let width = self.s.m.i32(32);
                 (self.s.m.bin(c, Bin::Sub, width, ones), None)
             }
-            Operation::SFf1I32B32 | Operation::SBcnt1I32B32 => {
+            Operation::SFf0I32B32 | Operation::SFf1I32B32 | Operation::SBcnt1I32B32 => {
                 // First set bit (-1 for zero, as DXIL's), or the bit count.
-                let a = src32(self, 0)?;
-                let op=if opcode==Operation::SFf1I32B32 {BitIntrinsic::FirstLow}else{BitIntrinsic::Count};
+                let mut a=src32(self,0)?;
+                if opcode==Operation::SFf0I32B32 {
+                    let ones=self.s.m.i32(u32::MAX);
+                    a=self.s.m.bin(c,Bin::Xor,a,ones);
+                }
+                let op=if opcode==Operation::SBcnt1I32B32 {BitIntrinsic::Count}else{BitIntrinsic::FirstLow};
                 let r=op.emit(self,a);
                 (r, None)
             }
@@ -305,8 +353,12 @@ impl<'a> Lower<'a> {
                 let w = self.s.m.bin(c, Bin::And, w, k127);
                 (self.bfe(a, b, w, opcode == Operation::SBfeI32), None)
             }
-            Operation::SAbsI32 => {
-                let a = src32(self, 0)?;
+            Operation::SAbsI32 | Operation::SAbsdiffI32 => {
+                let mut a = src32(self, 0)?;
+                if opcode==Operation::SAbsdiffI32 {
+                    let b=src32(self,1)?;
+                    a=self.s.m.bin(c,Bin::Sub,a,b);
+                }
                 (abs_word(&mut Scalar32Dxil {module:&mut self.s.m,block:c},a),None)
             }
             Operation::SBitset0B32 | Operation::SBitset1B32 => {
@@ -1130,6 +1182,45 @@ mod nte2_scalar_production_tests {
             }
         }
         assert_eq!(abs_word(&mut Cpu,0x80000000),0x80000000);
+    }
+
+    #[test]
+    fn wide_scan_replicate_and_bit_updates_match_native_words() {
+        let scan_low=|v:u32|if v==0 {u32::MAX}else{v.trailing_zeros()};
+        let scan_high=|v:u32|if v==0 {u32::MAX}else{v.leading_zeros()};
+        let mut values=vec![0,1,u64::MAX,0x8000000000000000,0x7fffffffffffffff,0x123456789abcdef0];
+        for i in 0..64 {values.push(1u64<<i);values.push(!(1u64<<i));}
+        let mut seed=0x123456789abcdef0u64;
+        for _ in 0..4096 {
+            seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            values.push(seed);
+        }
+        for x in values {
+            for invert in [false,true] {
+                let x=if invert {!x}else{x};
+                let (a,b)=(x as u32,(x>>32)as u32);
+                let want=if x==0 {u32::MAX}else{x.trailing_zeros()};
+                assert_eq!(combine_scan64(&mut Cpu,a,b,scan_low(a),scan_low(b)),want);
+            }
+            let (a,b)=(x as u32,(x>>32)as u32);
+            for signed in [false,true] {
+                let (lo,hi)=normalize_scan64(&mut Cpu,a,b,signed);
+                let norm=if signed&&x>>63!=0 {!x}else{x};
+                assert_eq!((u64::from(hi)<<32)|u64::from(lo),norm);
+                let want=if norm==0 {u32::MAX}else{norm.leading_zeros()};
+                assert_eq!(combine_scan64(&mut Cpu,hi,lo,scan_high(hi),scan_high(lo)),want);
+            }
+            for index in 0..128u32 {for set in [false,true] {
+                let (lo,hi)=update_pair_bit(&mut Cpu,a,b,index,set);
+                let bit=1u64<<(index&63);
+                assert_eq!((u64::from(hi)<<32)|u64::from(lo),if set{x|bit}else{x&!bit});
+            }}
+        }
+        for x in 0..=65535u32 {
+            let mut want=0;
+            for i in 0..16 {if x&(1<<i)!=0 {want|=3u32<<(i*2);}}
+            assert_eq!(replicate_half_bits(&mut Cpu,x),want);
+        }
     }
 
     #[test]

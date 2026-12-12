@@ -460,3 +460,99 @@ fn wide_equal<E:Scalar32Emitter>(e:&mut E,a0:E::Word,a1:E::Word,b0:E::Word,b1:E:
     let equal=e.and_condition(lo,hi);
     if negate {e.not_condition(equal)}else{equal}
 }
+
+
+/// Combine two native 32-bit bit scans. The near word is searched first;
+/// a result of -1 is preserved when neither word contains a matching bit.
+fn combine_scan64<E:Scalar32Emitter>(e:&mut E,near:E::Word,far:E::Word,near_scan:E::Word,far_scan:E::Word)->E::Word {
+    let zero=e.word(0);let k32=e.word(32);
+    let far_found=e.cmp(pred::NE,far,zero);
+    let extended=e.bin(Bin::Add,far_scan,k32);
+    let fallback=e.select(far_found,extended,far_scan);
+    let near_found=e.cmp(pred::NE,near,zero);
+    e.select(near_found,near_scan,fallback)
+}
+
+/// Signed first-high searches for a bit different from the original
+/// sign. Complement both words for negative inputs, then scan for one.
+fn normalize_scan64<E:Scalar32Emitter>(e:&mut E,lo:E::Word,hi:E::Word,signed:bool)->(E::Word,E::Word) {
+    if !signed {return (lo,hi);}
+    let shift=e.word(31);
+    let sign=e.bin(Bin::AShr,hi,shift);
+    (e.bin(Bin::Xor,lo,sign),e.bin(Bin::Xor,hi,sign))
+}
+
+/// Duplicate every bit of a 16-bit half into two adjacent bits.
+fn replicate_half_bits<E:Scalar32Emitter>(e:&mut E,x:E::Word)->E::Word {
+    let mask=e.word(0xffff);
+    let mut x=e.bin(Bin::And,x,mask);
+    for (shift,mask) in [(8,0x00ff00ff),(4,0x0f0f0f0f),(2,0x33333333),(1,0x55555555)] {
+        let n=e.word(shift);let m=e.word(mask);
+        let high=e.bin(Bin::Shl,x,n);
+        let spread=e.bin(Bin::Or,x,high);
+        x=e.bin(Bin::And,spread,m);
+    }
+    let one=e.word(1);
+    let twice=e.bin(Bin::Shl,x,one);
+    e.bin(Bin::Or,x,twice)
+}
+
+/// A single bit modification in a 64-bit register pair. Index bits above
+/// bit 5 are ignored, and the unselected word retains its exact value.
+fn update_pair_bit<E:Scalar32Emitter>(e:&mut E,lo:E::Word,hi:E::Word,index:E::Word,set:bool)->(E::Word,E::Word) {
+    let k32=e.word(32);let zero=e.word(0);
+    let upper=e.bin(Bin::And,index,k32);
+    let upper=e.cmp(pred::NE,upper,zero);
+    let l=update_word_bit(e,lo,index,set);
+    let h=update_word_bit(e,hi,index,set);
+    (e.select(upper,lo,l),e.select(upper,h,hi))
+}
+
+impl<'a> Lower<'a> {
+    /// Guest BFM width and offset are each six-bit unsigned fields.
+    fn scalar_mask64(&mut self,width:V,offset:V)->V {
+        let c=self.cur;let ty=self.s.m.int(64);
+        self.s.flags|=flags::INT64;
+        let mask=self.s.m.i32(63);
+        let w=self.s.m.bin(c,Bin::And,width,mask);
+        let o=self.s.m.bin(c,Bin::And,offset,mask);
+        let w=self.s.m.cast(c,Cast::ZExt,w,ty);
+        let o=self.s.m.cast(c,Cast::ZExt,o,ty);
+        let one=self.s.m.int_const(ty,1);
+        let m=self.s.m.bin(c,Bin::Shl,one,w);
+        let m=self.s.m.bin(c,Bin::Sub,m,one);
+        self.s.m.bin(c,Bin::Shl,m,o)
+    }
+    /// Guest BFE has a six-bit offset and seven-bit width. Saturate widths
+    /// >=64; all emitted native shifts remain in 0..63, even for width zero.
+    fn scalar_extract64(&mut self,x:V,control:V,signed:bool)->V {
+        let c=self.cur;let ty=self.s.m.int(64);
+        self.s.flags|=flags::INT64;
+        let k63=self.s.m.i32(63);let k64=self.s.m.i32(64);
+        let k16=self.s.m.i32(16);let k127=self.s.m.i32(127);
+        let off=self.s.m.bin(c,Bin::And,control,k63);
+        let off=self.s.m.cast(c,Cast::ZExt,off,ty);
+        let shifted=self.s.m.bin(c,if signed{Bin::AShr}else{Bin::LShr},x,off);
+        let width=self.s.m.bin(c,Bin::LShr,control,k16);
+        let width=self.s.m.bin(c,Bin::And,width,k127);
+        let full=self.s.m.cmp(c,pred::IUGE,width,k64);
+        let w=self.s.m.bin(c,Bin::And,width,k63);
+        let w64=self.s.m.cast(c,Cast::ZExt,w,ty);
+        let one=self.s.m.int_const(ty,1);
+        let ones=self.s.m.int_const(ty,-1);
+        let m=self.s.m.bin(c,Bin::Shl,one,w64);
+        let m=self.s.m.bin(c,Bin::Sub,m,one);
+        let m=self.s.m.select(c,full,ones,m);
+        let result=self.s.m.bin(c,Bin::And,shifted,m);
+        if !signed {return result;}
+        let left=self.s.m.bin(c,Bin::Sub,k64,w);
+        let left=self.s.m.bin(c,Bin::And,left,k63);
+        let left=self.s.m.cast(c,Cast::ZExt,left,ty);
+        let t=self.s.m.bin(c,Bin::Shl,result,left);
+        let t=self.s.m.bin(c,Bin::AShr,t,left);
+        let zero=self.s.m.i32(0);
+        let empty=self.s.m.cmp(c,pred::EQ,w,zero);
+        let keep=self.s.m.bin(c,Bin::Or,full,empty);
+        self.s.m.select(c,keep,result,t)
+    }
+}
