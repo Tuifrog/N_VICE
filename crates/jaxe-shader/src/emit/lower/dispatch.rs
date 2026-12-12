@@ -9,15 +9,15 @@ impl<'a> Lower<'a> {
         let opcode = inst.machine.operation();
         let name = opcode.mnemonic().unwrap_or("");
         self.cur_site = (b, i);
-        self.local_ok = name.starts_with("s_bcnt1_i32_")
-            || name.starts_with("s_ff1_i32_")
-            || name.starts_with("v_mbcnt_");
+        self.local_ok = matches!(opcode, Operation::SBcnt1I32B32 | Operation::SBcnt1I32B64)
+            || matches!(opcode, Operation::SFf1I32B32 | Operation::SFf1I32B64)
+            || matches!(opcode, Operation::VMbcntHiU32B32 | Operation::VMbcntLoU32B32);
         self.mask_ok = match self.mask_data {
             MaskData::Console => true,
             MaskData::Host => {
-                name.starts_with("s_bcnt1_i32_")
-                    || name.starts_with("s_ff1_i32_")
-                    || name.starts_with("v_mbcnt_")
+                matches!(opcode, Operation::SBcnt1I32B32 | Operation::SBcnt1I32B64)
+                    || matches!(opcode, Operation::SFf1I32B32 | Operation::SFf1I32B64)
+                    || matches!(opcode, Operation::VMbcntHiU32B32 | Operation::VMbcntLoU32B32)
                     || matches!(opcode, Operation::SCmpEqU32 | Operation::SCmpLgU32 | Operation::SCmpEqU64 | Operation::SCmpLgU64
                     )
             }
@@ -113,7 +113,7 @@ impl<'a> Lower<'a> {
         // (`JAXE_MESH_COUNTS=exact`: the output counts follow the block's first barrier)
         let counts_here = opcode == Operation::SBarrier
             && matches!(self.mesh_counts, Some((at, _)) if at == b)
-            && self.x.p.blocks[b].insts.iter().position(|i| i.name() == "s_barrier") == Some(i);
+            && self.x.p.blocks[b].insts.iter().position(|i| i.machine.operation() == Operation::SBarrier) == Some(i);
         let r = match &inst.fields {
             _ if self.made_of.evals.contains(&(b, i)) => self.make(inst, b, i),
             Fields::Sop { .. } => self.sop(inst),
@@ -135,7 +135,7 @@ impl<'a> Lower<'a> {
             }
             Fields::Sopp { .. } => Ok(()),
             Fields::Smem { .. } => self.smem(inst, (b, i)),
-            Fields::Valu(_) if name.starts_with("v_interp_") => self.interp(inst, (b, i)),
+            Fields::Valu(_) if matches!(opcode, Operation::VInterpMovF32 | Operation::VInterpP1F32 | Operation::VInterpP1llF16 | Operation::VInterpP1lvF16 | Operation::VInterpP2F16 | Operation::VInterpP2F32) => self.interp(inst, (b, i)),
             Fields::Valu(_) => self.valu(inst, b, i),
             Fields::Vintrp { .. } => self.interp(inst, (b, i)),
             // The ray and node test. A failure is a refusal at once: an
@@ -317,7 +317,7 @@ impl<'a> Lower<'a> {
             Operand::Scalar { code, .. } if code != NULL && code != EXEC => i.read(Reg::S(code)),
             _ => None,
         };
-        if !inst.name().starts_with("s_bcnt1_i32_") {
+        if !matches!(inst.machine.operation(), Operation::SBcnt1I32B32 | Operation::SBcnt1I32B64) {
             return false;
         }
         let Fields::Sop { src, .. } = &inst.fields else {
@@ -329,7 +329,7 @@ impl<'a> Lower<'a> {
         let Fields::Sop { src, .. } = &xor.fields else {
             return false;
         };
-        if !matches!(xor.name(), "s_xor_b64" | "s_xor_b32")
+        if !matches!(xor.machine.operation(), Operation::SXorB64 | Operation::SXorB32)
             || !src
                 .iter()
                 .any(|o| matches!(o, Operand::Scalar { code: EXEC, .. }))
@@ -342,7 +342,7 @@ impl<'a> Lower<'a> {
         let Fields::Valu(f) = &cmp.fields else {
             return false;
         };
-        if !matches!(cmp.name(), "v_cmp_eq_u32" | "v_cmp_eq_i32") || f.sdwa.is_some() || f.dpp.is_some() {
+        if !matches!(cmp.machine.operation(), Operation::VCmpEqU32 | Operation::VCmpEqI32) || f.sdwa.is_some() || f.dpp.is_some() {
             return false;
         }
         let lanes = f.src.iter().find_map(|o| match *o {
@@ -352,7 +352,7 @@ impl<'a> Lower<'a> {
         let first = f.src.iter().find_map(|o| scalar(cmp, o)).and_then(writer);
         lanes.is_some()
             && first.is_some_and(|fl| {
-                fl.name() == "v_readfirstlane_b32"
+                fl.machine.operation() == Operation::VReadfirstlaneB32
                     && matches!(&fl.fields, Fields::Valu(g)
                         if matches!(g.src.first(), Some(&Operand::Vector { reg, .. })
                             if fl.read(Reg::V(reg)) == lanes))

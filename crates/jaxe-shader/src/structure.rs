@@ -648,7 +648,7 @@ impl Structured {
 pub fn live_quad_sources(program: &Program) -> HashSet<Value> {
     let mut sources = HashSet::new();
     for inst in program.blocks.iter().flat_map(|b| &b.insts) {
-        if inst.name().starts_with("s_wqm_b") {
+        if matches!(inst.machine.operation(), Operation::SWqmB32 | Operation::SWqmB64) {
             sources.extend(inst.reads.iter().filter(|r| matches!(r.0, Reg::S(_))).map(|r| r.1));
         }
     }
@@ -919,7 +919,7 @@ impl<'a> Lanes<'a> {
             // condition for it is kept beside the path conditions (it narrows no edge).
             if let Exit::Jump(_) = p.blocks[b].exit
                 && let Some(last) = p.blocks[b].insts.last()
-                && last.name() == "s_cbranch_execz"
+                && last.machine.operation() == Operation::SCbranchExecz
             {
                 self.left[b] = Some(self.branch(last));
             }

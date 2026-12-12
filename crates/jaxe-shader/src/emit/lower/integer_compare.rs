@@ -12,97 +12,26 @@ impl<'a> Lower<'a> {
             let (r,_)=op.emit(&mut Scalar32Dxil {module:&mut self.s.m,block:c},a,b,false);
             return Ok(r);
         }
+        if let Some((recipe,arity))=IntegerRecipe::decode(opcode) {
+            let a=s(self,0)?;
+            let b=s(self,1)?;
+            let d=if arity==3 {Some(s(self,2)?)}else{None};
+            return Ok(recipe.emit(&mut Scalar32Dxil {module:&mut self.s.m,block:c},a,b,d));
+        }
         let k = |l: &mut Self, x: u32| l.s.m.i32(x);
         let m31 = |l: &mut Self, x: V| {
             let k31 = l.s.m.i32(31);
             l.s.m.bin(c, Bin::And, x, k31)
         };
         Ok(match opcode {
-            Operation::VLshlAddU32 | Operation::VLshlOrB32 | Operation::VAddLshlU32 | Operation::VAndOrB32
-            | Operation::VOr3B32 | Operation::VXadU32 | Operation::VAdd3U32 | Operation::VXor3B32 => {
-                let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                match opcode {
-                    Operation::VLshlAddU32 | Operation::VLshlOrB32 => {
-                        let b = m31(self, b);
-                        let t = self.s.m.bin(c, Bin::Shl, a, b);
-                        let op = if opcode == Operation::VLshlAddU32 {
-                            Bin::Add
-                        } else {
-                            Bin::Or
-                        };
-                        self.s.m.bin(c, op, t, d)
-                    }
-                    Operation::VAddLshlU32 => {
-                        let t = self.s.m.bin(c, Bin::Add, a, b);
-                        let d = m31(self, d);
-                        self.s.m.bin(c, Bin::Shl, t, d)
-                    }
-                    _ => {
-                        let (o1, o2) = match opcode {
-                            Operation::VAndOrB32 => (Bin::And, Bin::Or),
-                            Operation::VOr3B32 => (Bin::Or, Bin::Or),
-                            Operation::VXadU32 => (Bin::Xor, Bin::Add),
-                            Operation::VAdd3U32 => (Bin::Add, Bin::Add),
-                            _ => (Bin::Xor, Bin::Xor),
-                        };
-                        let t = self.s.m.bin(c, o1, a, b);
-                        self.s.m.bin(c, o2, t, d)
-                    }
-                }
-            }
-            Operation::VMulU32U24 | Operation::VMulI32I24 => {
-                let (a, b) = (s(self, 0)?, s(self, 1)?);
-                let (sh, op) = (
-                    k(self, 8),
-                    if opcode == Operation::VMulI32I24 {
-                        Bin::AShr
-                    } else {
-                        Bin::LShr
-                    },
-                );
-                let a = self.s.m.bin(c, Bin::Shl, a, sh);
-                let a = self.s.m.bin(c, op, a, sh);
-                let b = self.s.m.bin(c, Bin::Shl, b, sh);
-                let b = self.s.m.bin(c, op, b, sh);
-                self.s.m.bin(c, Bin::Mul, a, b)
-            }
             Operation::VBfeU32 | Operation::VBfeI32 => {
                 let (a, off, w) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
                 let w = m31(self, w);
                 self.bfe(a, off, w, opcode == Operation::VBfeI32)
             }
-            Operation::VBfiB32 => {
-                let (m, a, b) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let ones = k(self, u32::MAX);
-                let nm = self.s.m.bin(c, Bin::Xor, m, ones);
-                let x = self.s.m.bin(c, Bin::And, m, a);
-                let y = self.s.m.bin(c, Bin::And, nm, b);
-                self.s.m.bin(c, Bin::Or, x, y)
-            }
             Operation::VMulHiU32 | Operation::VMulHiI32 => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
                 self.mul_hi(a, b, opcode == Operation::VMulHiI32)
-            }
-            Operation::VAlignbitB32 | Operation::VAlignbyteB32 => {
-                // The low dword of {a, b} >> shift.
-                let (a, b, sh) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let sh = if opcode == Operation::VAlignbyteB32 {
-                    let three = k(self, 3);
-                    let t = self.s.m.bin(c, Bin::And, sh, three);
-                    let k3 = k(self, 3);
-                    self.s.m.bin(c, Bin::Shl, t, k3)
-                } else {
-                    m31(self, sh)
-                };
-                let k32 = k(self, 32);
-                let lo = self.s.m.bin(c, Bin::LShr, b, sh);
-                let left = self.s.m.bin(c, Bin::Sub, k32, sh);
-                let left = m31(self, left);
-                let hi = self.s.m.bin(c, Bin::Shl, a, left);
-                let zero = k(self, 0);
-                let none = self.s.m.cmp(c, pred::EQ, sh, zero);
-                let hi = self.s.m.select(c, none, zero, hi);
-                self.s.m.bin(c, Bin::Or, lo, hi)
             }
             Operation::VBfrevB32 => {
                 let a = s(self, 0)?;
@@ -115,53 +44,6 @@ impl<'a> Lower<'a> {
                     .s
                     .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, 31, &[a]);
                 self.s.m.bin(c, Bin::Add, n, b)
-            }
-            Operation::VMadU32U24 | Operation::VMadI32I24 => {
-                let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let (sh, op) = (
-                    k(self, 8),
-                    if opcode == Operation::VMadI32I24 {
-                        Bin::AShr
-                    } else {
-                        Bin::LShr
-                    },
-                );
-                let a = self.s.m.bin(c, Bin::Shl, a, sh);
-                let a = self.s.m.bin(c, op, a, sh);
-                let b = self.s.m.bin(c, Bin::Shl, b, sh);
-                let b = self.s.m.bin(c, op, b, sh);
-                let m = self.s.m.bin(c, Bin::Mul, a, b);
-                self.s.m.bin(c, Bin::Add, m, d)
-            }
-            Operation::VMin3I32 | Operation::VMax3I32 | Operation::VMin3U32 | Operation::VMax3U32 | Operation::VMed3I32
-            | Operation::VMed3U32 => {
-                let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let signed = matches!(opcode, Operation::VMin3I32 | Operation::VMax3I32 | Operation::VMed3I32);
-                let (lt, gt) = if signed {
-                    (pred::SLT, pred::SGT)
-                } else {
-                    (pred::IULT, pred::IUGT)
-                };
-                let pick = |l: &mut Self, p, x, y| {
-                    let t = l.s.m.cmp(c, p, x, y);
-                    l.s.m.select(c, t, x, y)
-                };
-                match opcode {
-                    Operation::VMin3I32 | Operation::VMin3U32 => {
-                        let t = pick(self, lt, a, b);
-                        pick(self, lt, t, d)
-                    }
-                    Operation::VMax3I32 | Operation::VMax3U32 => {
-                        let t = pick(self, gt, a, b);
-                        pick(self, gt, t, d)
-                    }
-                    _ => {
-                        let lo = pick(self, lt, a, b);
-                        let hi = pick(self, gt, a, b);
-                        let t = pick(self, lt, hi, d);
-                        pick(self, gt, lo, t)
-                    }
-                }
             }
             Operation::VPermB32 => {
                 // Byte i of the result is byte S of {src0, src1} (src1 the
@@ -248,15 +130,6 @@ impl<'a> Lower<'a> {
                     r = self.s.m.bin(c, Bin::Or, r, byte);
                 }
                 r
-            }
-            Operation::VBfmB32 => {
-                // ((1 << src0[4:0]) - 1) << src1[4:0]
-                let (a, b) = (s(self, 0)?, s(self, 1)?);
-                let one = k(self, 1);
-                let (a, b) = (m31(self, a), m31(self, b));
-                let m = self.s.m.bin(c, Bin::Shl, one, a);
-                let m = self.s.m.bin(c, Bin::Sub, m, one);
-                self.s.m.bin(c, Bin::Shl, m, b)
             }
             Operation::VCvtPkU8F32 => {
                 // src0 rounded to nearest even and saturated to a byte, into

@@ -535,6 +535,7 @@ include!("lower/resources.rs");
 include!("lower/float_recipes.rs");
 include!("lower/vector.rs");
 include!("lower/numeric_formats.rs");
+include!("lower/integer_recipes.rs");
 include!("lower/integer_compare.rs");
 include!("lower/interpolation.rs");
 include!("lower/images.rs");

@@ -648,7 +648,7 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
     let which = (0..p.blocks.len())
         .filter(|&b| {
             matches!(p.blocks[b].exit, Exit::Branch { taken, .. } if ends(taken))
-                && p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz")
+                && p.blocks[b].insts.last().is_some_and(|i| i.machine.operation() == Operation::SCbranchExecz)
         })
         .collect();
     strip(p, which)
@@ -949,19 +949,14 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     // and overwrites it at once where two branches end together).
     let mut live: std::collections::HashSet<Value> = Default::default();
     let idle = |inst: &Inst, live: &std::collections::HashSet<Value>| {
-        let name = inst.name();
+        let opcode=inst.machine.operation();
         matches!(inst.fields, crate::gfx10::Fields::Sop { .. })
-            && !(name.starts_with("s_setpc")
-                || name.starts_with("s_swappc")
-                || name.starts_with("s_call")
-                || name.starts_with("s_rfe")
-                || name.starts_with("s_movrel")
-                || name.starts_with("s_subvector"))
+            && !matches!(opcode, Operation::SCallB64 | Operation::SMovreldB32 | Operation::SMovreldB64 | Operation::SMovrelsB32 | Operation::SMovrelsB64 | Operation::SMovrelsd2B32 | Operation::SRfeB64 | Operation::SSetpcB64 | Operation::SSubvectorLoopBegin | Operation::SSubvectorLoopEnd | Operation::SSwappcB64)
             && inst.writes.iter().all(|w| !live.contains(&w.1))
     };
     for block in &p.blocks {
         for inst in &block.insts {
-            if matches!(inst.name(), "s_mov_b32" | "s_mov_b64")
+            if matches!(inst.machine.operation(), Operation::SMovB32 | Operation::SMovB64)
                 && inst.reads.len() == inst.writes.len()
                 && inst.reads.iter().chain(&inst.writes).all(|r| matches!(r.0, Reg::S(_)))
             {
@@ -1050,19 +1045,19 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 set(&mut facts, v, empty, scc);
             }
             for inst in &block.insts {
-                let name = inst.name();
+                let opcode=inst.machine.operation();
                 let none = empty_mask(inst, &facts, EXEC);
                 let mut empty = vec![false; inst.writes.len()];
                 let mut scc = None;
-                if matches!(name, "s_mov_b32" | "s_mov_b64")
+                if matches!(opcode, Operation::SMovB32 | Operation::SMovB64)
                     && inst.reads.len() == inst.writes.len()
                     && inst.reads.iter().chain(&inst.writes).all(|r| matches!(r.0, Reg::S(_)))
                 {
                     for (e, r) in empty.iter_mut().zip(&inst.reads) {
                         *e = facts.0.contains(&r.1);
                     }
-                } else if none && name.contains("saveexec") {
-                    let narrows = name.starts_with("s_and_saveexec") || name.starts_with("s_andn1_saveexec");
+                } else if none && matches!(opcode, Operation::SAndSaveexecB32 | Operation::SAndSaveexecB64 | Operation::SAndn1SaveexecB32 | Operation::SAndn1SaveexecB64 | Operation::SAndn2SaveexecB32 | Operation::SAndn2SaveexecB64 | Operation::SNandSaveexecB32 | Operation::SNandSaveexecB64 | Operation::SNorSaveexecB32 | Operation::SNorSaveexecB64 | Operation::SOrSaveexecB32 | Operation::SOrSaveexecB64 | Operation::SOrn1SaveexecB32 | Operation::SOrn1SaveexecB64 | Operation::SOrn2SaveexecB32 | Operation::SOrn2SaveexecB64 | Operation::SXnorSaveexecB32 | Operation::SXnorSaveexecB64 | Operation::SXorSaveexecB32 | Operation::SXorSaveexecB64) {
+                    let narrows=matches!(opcode, Operation::SAndSaveexecB32 | Operation::SAndSaveexecB64 | Operation::SAndn1SaveexecB32 | Operation::SAndn1SaveexecB64);
                     for (e, w) in empty.iter_mut().zip(&inst.writes) {
                         *e = match w.0 {
                             Reg::S(_) if exec(w) => narrows,
@@ -1071,7 +1066,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                         };
                     }
                     scc = narrows.then_some(false);
-                } else if none && name.starts_with("v_cmp") {
+                } else if none && opcode.is_vector_compare() {
                     empty.fill(true);
                 }
                 for (e, w) in empty.into_iter().zip(&inst.writes) {
@@ -1082,15 +1077,15 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             match block.exit {
                 Exit::Jump(t) => (true, on(t, facts).into_iter().collect()),
                 Exit::Branch { taken, not_taken } => {
-                    let decided = block.insts.last().and_then(|last| match last.name() {
-                        "s_cbranch_execz" => empty_mask(last, &facts, EXEC).then_some(taken),
-                        "s_cbranch_execnz" => empty_mask(last, &facts, EXEC).then_some(not_taken),
-                        "s_cbranch_vccz" => empty_mask(last, &facts, VCC).then_some(taken),
-                        "s_cbranch_vccnz" => empty_mask(last, &facts, VCC).then_some(not_taken),
-                        name @ ("s_cbranch_scc0" | "s_cbranch_scc1") => last
+                    let decided = block.insts.last().and_then(|last| match last.machine.operation() {
+                        Operation::SCbranchExecz => empty_mask(last, &facts, EXEC).then_some(taken),
+                        Operation::SCbranchExecnz => empty_mask(last, &facts, EXEC).then_some(not_taken),
+                        Operation::SCbranchVccz => empty_mask(last, &facts, VCC).then_some(taken),
+                        Operation::SCbranchVccnz => empty_mask(last, &facts, VCC).then_some(not_taken),
+                        name @ (Operation::SCbranchScc0 | Operation::SCbranchScc1) => last
                             .read(Reg::Scc)
                             .and_then(|v| facts.1.get(&v))
-                            .map(|&s| if s == (name == "s_cbranch_scc1") { taken } else { not_taken }),
+                            .map(|&s| if s == (name == Operation::SCbranchScc1) { taken } else { not_taken }),
                         _ => None,
                     });
                     match decided {
@@ -1167,7 +1162,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             p.blocks[x]
                 .insts
                 .iter()
-                .any(|i| i.name().starts_with("v_readfirstlane") || i.name().starts_with("v_readlane"))
+                .any(|i| matches!(i.machine.operation(), Operation::VReadfirstlaneB32 | Operation::VReadlaneB32))
         });
         let start: State = (first, b, facts);
         decided_cycle(start.clone()) || reads_lanes && any_cycle(start)
@@ -1230,7 +1225,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
                 return false;
             };
-            p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz")
+            p.blocks[b].insts.last().is_some_and(|i| i.machine.operation() == Operation::SCbranchExecz)
                 && (ends(taken) || skipped(b, taken, not_taken).is_some())
         })
         .collect();
@@ -1263,7 +1258,7 @@ pub(crate) fn left(p: &Program) -> Vec<Left> {
         let (Exit::Jump(first), Some(last)) = (block.exit, block.insts.last()) else {
             continue;
         };
-        if last.name() != "s_cbranch_execz" {
+        if last.machine.operation() != Operation::SCbranchExecz {
             continue;
         }
         let next = last.machine.offset as i64 + 4 * last.machine.words.len() as i64;

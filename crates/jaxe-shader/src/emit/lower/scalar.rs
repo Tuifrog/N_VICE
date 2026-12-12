@@ -389,14 +389,9 @@ impl<'a> Lower<'a> {
                 }
             }
             Operation::SBfmB32 => {
-                let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let k31 = self.s.m.i32(31);
-                let one = self.s.m.i32(1);
-                let a = self.s.m.bin(c, Bin::And, a, k31);
-                let b = self.s.m.bin(c, Bin::And, b, k31);
-                let m = self.s.m.bin(c, Bin::Shl, one, a);
-                let m = self.s.m.bin(c, Bin::Sub, m, one);
-                (self.s.m.bin(c, Bin::Shl, m, b), None)
+                let (a,b)=(src32(self,0)?,src32(self,1)?);
+                let r=IntegerRecipe::BitMask.emit(&mut Scalar32Dxil {module:&mut self.s.m,block:c},a,b,None);
+                (r,None)
             }
             _ => return Err(name),
         };
@@ -788,6 +783,51 @@ mod nte2_scalar_production_tests {
                 (a&0xffff)|(b&0xffff0000));
             assert_eq!(pack_scalar16(&mut Cpu,true,true,a,b),
                 (a>>16)|(b&0xffff0000));
+        }
+    }
+
+    #[test]
+    fn integer_recipes_match_independent_word_references() {
+        let cases=[0,1,2,31,32,63,0x007fffff,0x00800000,0x00ffffff,0x7fffffff,0x80000000,u32::MAX];
+        let mut seed=0xa0761d6478bd642fu64;
+        for a in cases { for b in cases { for d in cases {
+            check_integer(a,b,d);
+        }}}
+        for _ in 0..4096 {
+            seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            check_integer(seed as u32,(seed>>32)as u32,seed.rotate_left(19)as u32);
+        }
+        fn check_integer(a:u32,b:u32,d:u32) {
+            let sx24=|x:u32|((x<<8)as i32)>>8;
+            let signed=sx24(a).wrapping_mul(sx24(b))as u32;
+            let unsigned=(a&0xffffff).wrapping_mul(b&0xffffff);
+            let mut u=[a,b,d];u.sort_unstable();
+            let mut i=[a as i32,b as i32,d as i32];i.sort_unstable();
+            let concat=(u64::from(a)<<32)|u64::from(b);
+            for (opcode,want) in [
+                (Operation::VLshlAddU32,a.wrapping_shl(b).wrapping_add(d)),
+                (Operation::VLshlOrB32,a.wrapping_shl(b)|d),
+                (Operation::VAddLshlU32,a.wrapping_add(b).wrapping_shl(d)),
+                (Operation::VAndOrB32,(a&b)|d),
+                (Operation::VOr3B32,a|b|d),
+                (Operation::VXadU32,(a^b).wrapping_add(d)),
+                (Operation::VAdd3U32,a.wrapping_add(b).wrapping_add(d)),
+                (Operation::VXor3B32,a^b^d),
+                (Operation::VMulU32U24,unsigned),
+                (Operation::VMulI32I24,signed),
+                (Operation::VMadU32U24,unsigned.wrapping_add(d)),
+                (Operation::VMadI32I24,signed.wrapping_add(d)),
+                (Operation::VBfiB32,(a&b)|(!a&d)),
+                (Operation::VAlignbitB32,(concat>>(d&31))as u32),
+                (Operation::VAlignbyteB32,(concat>>((d&3)*8))as u32),
+                (Operation::VBfmB32,((1u32<<(a&31))-1).wrapping_shl(b)),
+                (Operation::SBfmB32,((1u32<<(a&31))-1).wrapping_shl(b)),
+                (Operation::VMin3U32,u[0]),(Operation::VMax3U32,u[2]),(Operation::VMed3U32,u[1]),
+                (Operation::VMin3I32,i[0]as u32),(Operation::VMax3I32,i[2]as u32),(Operation::VMed3I32,i[1]as u32),
+            ] {
+                let (op,arity)=IntegerRecipe::decode(opcode).unwrap();
+                assert_eq!(op.emit(&mut Cpu,a,b,(arity==3).then_some(d)),want,"{opcode:?} {a:#x} {b:#x} {d:#x}");
+            }
         }
     }
 
