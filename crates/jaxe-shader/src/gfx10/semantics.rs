@@ -528,7 +528,7 @@ impl MaskOperation {
     pub(crate) fn changes_exec(self)->bool {self.exec!=ExecWrite::None}
     /// An AND-family save can never activate a lane of an empty EXEC.
     pub(crate) fn narrows_empty_exec(self)->bool {
-        self.saves_exec()&&matches!(self.logic,MaskLogic::And|MaskLogic::Andn1|MaskLogic::Andn2)
+        self.saves_exec()&&matches!(self.logic,MaskLogic::And|MaskLogic::Andn1)
     }
 }
 
@@ -575,9 +575,32 @@ mod nte2_execution_semantics_tests {
                 let name=op.mnemonic().unwrap();
                 assert_eq!(m.saves_exec(),name.contains("_saveexec_"));
                 assert_eq!(m.changes_exec(),name.contains("_saveexec_")||name.contains("_wrexec_"));
-                let narrows=name.starts_with("s_and")&&name.contains("_saveexec_");
+                let narrows=(name.starts_with("s_and_")||name.starts_with("s_andn1_"))&&name.contains("_saveexec_");
                 assert_eq!(m.narrows_empty_exec(),narrows);
             }
         }
+    }
+}
+
+
+/// All vector-relative moves share the same operand and indexing semantics.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct VectorRelativeMove {
+    pub(crate) source:bool,
+    pub(crate) destination:bool,
+    pub(crate) split:bool,
+    pub(crate) swap:bool,
+}
+impl Operation {
+    pub(crate) const fn vector_relative_move(self)->Option<VectorRelativeMove> {
+        let (source,destination,split,swap)=match self {
+            Self::VMovrelsB32=>(true,false,false,false),
+            Self::VMovreldB32=>(false,true,false,false),
+            Self::VMovrelsdB32=>(true,true,false,false),
+            Self::VMovrelsd2B32=>(true,true,true,false),
+            Self::VSwaprelB32=>(true,true,true,true),
+            _=>return None,
+        };
+        Some(VectorRelativeMove{source,destination,split,swap})
     }
 }

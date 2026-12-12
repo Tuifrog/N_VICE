@@ -162,18 +162,31 @@ impl<'a> Lower<'a> {
             return conversion.emit(self,inst,guard);
         }
         match opcode {
-            Operation::VMadU64U32 => {
+            Operation::VMadU64U32 | Operation::VMadI64I32 => {
                 // a * b + c, c and the result 64 bits wide; the carry out
                 // of the sum is this lane's bit of the mask it names.
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
                 let x = self.src64(inst, 2)?;
                 let i64t = self.s.m.int(64);
                 self.s.flags |= flags::INT64;
-                let a = self.s.m.cast(c, Cast::ZExt, a, i64t);
-                let b = self.s.m.cast(c, Cast::ZExt, b, i64t);
+                let signed=opcode==Operation::VMadI64I32;
+                if signed && (v.clamp||v.omod!=0||v.neg!=0||v.abs!=0) {
+                    return Err("modifiers on signed wide multiply-add");
+                }
+                let extend=if signed{Cast::SExt}else{Cast::ZExt};
+                let a = self.s.m.cast(c, extend, a, i64t);
+                let b = self.s.m.cast(c, extend, b, i64t);
                 let product = self.s.m.bin(c, Bin::Mul, a, b);
                 let r = self.s.m.bin(c, Bin::Add, product, x);
                 let carry = self.s.m.cmp(c, pred::IULT, r, x);
+                // Bit 64 of the exact signed 65-bit sum, not overflow.
+                let carry=if signed {
+                    let zero=self.s.m.int_const(i64t,0);
+                    let p=self.s.m.cmp(c,pred::SLT,product,zero);
+                    let q=self.s.m.cmp(c,pred::SLT,x,zero);
+                    let sign=self.s.m.bin(c,Bin::Xor,p,q);
+                    self.s.m.bin(c,Bin::Xor,carry,sign)
+                }else{carry};
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a 64-bit result");
                 };
@@ -202,49 +215,9 @@ impl<'a> Lower<'a> {
                 let r=op.emit(&mut Float32Dxil {lower:self,inst},x,y,z);
                 float(self,r)
             }
-            Operation::VMovrelsB32 | Operation::VMovreldB32 | Operation::VMovrelsdB32 => {
-                // M0 indexes the source (movrels), the destination (movreld)
-                // or both, from the encoded register up to the program's
-                // VGPR count (the registers the instruction reads or writes).
-                let m0 = self.i32_of(inst.read(Reg::S(crate::ir::M0)).ok_or("M0")?)?;
-                let (
-                    Some(&Operand::Vector { reg: sreg, .. }),
-                    Some(Operand::Vector { reg: dreg, .. }),
-                ) = (v.src.first(), v.dst)
-                else {
-                    return Err("an M0-relative move");
-                };
-                let indexed_src = opcode != Operation::VMovreldB32;
-                let value = if indexed_src {
-                    let mut r = self.s.m.i32(0);
-                    for k in 0..=255u8.saturating_sub(sreg) {
-                        let Some(x) = inst.read(Reg::V(sreg + k)) else {
-                            break;
-                        };
-                        let x = self.i32_of(x)?;
-                        let kk = self.s.m.i32(u32::from(k));
-                        r=indexed_word(&mut Scalar32Dxil {module:&mut self.s.m,block:c},m0,kk,x,r);
-                    }
-                    r
-                } else {
-                    s(self, 0)?
-                };
-                if opcode == Operation::VMovrelsB32 {
-                    return int(self, value);
-                }
-                for k in 0..=255u8.saturating_sub(dreg) {
-                    let Some(_) = inst.write(Reg::V(dreg + k)) else {
-                        break;
-                    };
-                    let old = match inst.read(Reg::V(dreg + k)) {
-                        Some(o) => self.i32_of(o)?,
-                        None => self.s.m.i32(0),
-                    };
-                    let kk = self.s.m.i32(u32::from(k));
-                    let x=indexed_word(&mut Scalar32Dxil {module:&mut self.s.m,block:c},m0,kk,value,old);
-                    self.write_placed(inst, Reg::V(dreg + k), x, guard);
-                }
-                Ok(())
+            Operation::VMovrelsB32 | Operation::VMovreldB32 | Operation::VMovrelsdB32
+            | Operation::VMovrelsd2B32 | Operation::VSwaprelB32 => {
+                self.vector_relative(inst,guard)
             }
             Operation::VSwapB32 => {
                 let (
@@ -706,6 +679,44 @@ impl<'a> Lower<'a> {
         for &(_,w) in &inst.writes {
             self.vals.entry(w).or_insert(Val::Missing("a lane mask read as data"));
         }
+    }
+
+    /// Relative moves select source values before writing either range.
+    /// Iterate the exact SSA write union, including overlapping ranges.
+    fn vector_relative(&mut self,inst:&Inst,guard:Option<V>)->Result<(),Why> {
+        let Fields::Valu(v)=&inst.fields else{return Err("relative VALU fields");};
+        let op=inst.machine.operation().vector_relative_move().ok_or("relative VALU opcode")?;
+        if v.abs!=0||v.neg!=0||v.omod!=0||v.clamp||v.sdwa.is_some()||v.dpp.is_some()||v.opsel!=0 {
+            return Err("modifiers on a relative vector move");
+        }
+        let (Some(&Operand::Vector{reg:src,..}),Some(Operand::Vector{reg:dst,..}))=(v.src.first(),v.dst)
+            else{return Err("a relative vector register");};
+        let m0=self.i32_of(inst.read(Reg::S(crate::ir::M0)).ok_or("M0")?)?;
+        let c=self.cur;
+        let (si,di)=relative_indices(&mut Scalar32Dxil {module:&mut self.s.m,block:c},m0,op.source,op.destination,op.split);
+        let mut read_indexed=|l:&mut Self,base:u8,index:V|->Result<V,Why>{
+            let mut value=l.s.m.i32(0);
+            for &(reg,old) in &inst.reads {
+                let Reg::V(reg)=reg else{continue;};
+                let Some(offset)=reg.checked_sub(base) else{continue;};
+                let x=l.i32_of(old)?;
+                let k=l.s.m.i32(u32::from(offset));
+                value=indexed_word(&mut Scalar32Dxil {module:&mut l.s.m,block:c},index,k,x,value);
+            }
+            Ok(value)
+        };
+        let source=if op.source {read_indexed(self,src,si)?}else{self.src(inst,0)?};
+        let other=if op.swap {Some(read_indexed(self,dst,di)?)}else{None};
+        if !op.destination {return self.write_i(inst,source,guard);}
+        for &(reg,_) in &inst.writes {
+            let Reg::V(r)=reg else{continue;};
+            let old=self.i32_of(inst.read(reg).ok_or("an unread relative destination")?)?;
+            let ds=r.checked_sub(dst).map(|k|self.s.m.i32(u32::from(k)));
+            let ss=if op.swap {r.checked_sub(src).map(|k|self.s.m.i32(u32::from(k)))}else{None};
+            let x=relative_write_word(&mut Scalar32Dxil {module:&mut self.s.m,block:c},old,si,di,ss,ds,source,other);
+            self.write_placed(inst,reg,x,guard);
+        }
+        Ok(())
     }
 
 }

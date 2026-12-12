@@ -18,6 +18,7 @@ mod fields;
 mod opcodes;
 mod operation;
 pub(crate) use operation::Operation;
+pub(crate) use fields::salu_dwords;
 mod semantics;
 pub(crate) use semantics::{BranchSource, Comparison, CompareSource, CompareType, ExecWrite, MaskBackend, MaskLogic, Relation};
 mod sp3;

@@ -74,6 +74,25 @@ impl<'a> Lower<'a> {
                 let v = inst.read(Reg::V(reg)).ok_or("an unread operand")?;
                 self.i32_of(v)
             }
+            Operand::Const(253) => {
+                let bit=self.scc_in(inst)?;
+                Ok(self.s.m.cast(self.cur,Cast::ZExt,bit,self.s.t.i32))
+            }
+            Operand::Const(code @ (251|252)) => {
+                // VCCZ/EXECZ are wave-wide register tests, not individual
+                // lane tests. Only the console layout can be used as data.
+                if self.mask_data!=MaskData::Console {return Err("a zero flag in host mask layout");}
+                let reg=if code==251 {crate::ir::VCC}else{EXEC};
+                let lo=self.i32_of(inst.read(Reg::S(reg)).ok_or("an unread zero-flag mask")?)?;
+                let c=self.cur;
+                let word=if self.x.p.wave64 {
+                    let hi=self.i32_of(inst.read(Reg::S(reg+1)).ok_or("an unread high zero-flag mask")?)?;
+                    self.s.m.bin(c,Bin::Or,lo,hi)
+                }else{lo};
+                let zero=self.s.m.i32(0);
+                let flag=self.s.m.cmp(c,pred::EQ,word,zero);
+                Ok(self.s.m.cast(c,Cast::ZExt,flag,self.s.t.i32))
+            }
             Operand::Const(c) => crate::resource::inline(c)
                 .map(|x| self.s.m.i32(x))
                 .ok_or("a special operand (vccz, execz, scc, lds_direct)"),

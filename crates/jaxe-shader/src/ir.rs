@@ -1932,12 +1932,9 @@ fn effects(
             _ => return Err(unsupported()),
         },
         Fields::Valu(v) => {
-            let (src_indexed, dst_indexed) = match opcode {
-                Operation::VMovrelsB32 => (true, false),
-                Operation::VMovreldB32 => (false, true),
-                Operation::VMovrelsdB32 | Operation::VMovrelsd2B32 | Operation::VSwaprelB32 => (true, true),
-                _ => (false, false),
-            };
+            let relative=opcode.vector_relative_move();
+            let src_indexed=relative.is_some_and(|m|m.source);
+            let dst_indexed=relative.is_some_and(|m|m.destination);
             // v[reg + M0] for any M0 that stays inside the program's VGPRs.
             let indexed = |op: &Operand, out: &mut Vec<Reg>| match *op {
                 Operand::Vector { reg, .. } if u16::from(reg) < vgprs => {
@@ -1957,7 +1954,7 @@ fn effects(
                 }
             }
             // GFX10 compares into EXEC write nothing else.
-            if matches!(opcode, Operation::VCmpxClassF16 | Operation::VCmpxClassF32 | Operation::VCmpxClassF64 | Operation::VCmpxEqF16 | Operation::VCmpxEqF32 | Operation::VCmpxEqF64 | Operation::VCmpxEqI16 | Operation::VCmpxEqI32 | Operation::VCmpxEqI64 | Operation::VCmpxEqU16 | Operation::VCmpxEqU32 | Operation::VCmpxEqU64 | Operation::VCmpxFF16 | Operation::VCmpxFF32 | Operation::VCmpxFF64 | Operation::VCmpxFI32 | Operation::VCmpxFI64 | Operation::VCmpxFU32 | Operation::VCmpxFU64 | Operation::VCmpxGeF16 | Operation::VCmpxGeF32 | Operation::VCmpxGeF64 | Operation::VCmpxGeI16 | Operation::VCmpxGeI32 | Operation::VCmpxGeI64 | Operation::VCmpxGeU16 | Operation::VCmpxGeU32 | Operation::VCmpxGeU64 | Operation::VCmpxGtF16 | Operation::VCmpxGtF32 | Operation::VCmpxGtF64 | Operation::VCmpxGtI16 | Operation::VCmpxGtI32 | Operation::VCmpxGtI64 | Operation::VCmpxGtU16 | Operation::VCmpxGtU32 | Operation::VCmpxGtU64 | Operation::VCmpxLeF16 | Operation::VCmpxLeF32 | Operation::VCmpxLeF64 | Operation::VCmpxLeI16 | Operation::VCmpxLeI32 | Operation::VCmpxLeI64 | Operation::VCmpxLeU16 | Operation::VCmpxLeU32 | Operation::VCmpxLeU64 | Operation::VCmpxLgF16 | Operation::VCmpxLgF32 | Operation::VCmpxLgF64 | Operation::VCmpxLtF16 | Operation::VCmpxLtF32 | Operation::VCmpxLtF64 | Operation::VCmpxLtI16 | Operation::VCmpxLtI32 | Operation::VCmpxLtI64 | Operation::VCmpxLtU16 | Operation::VCmpxLtU32 | Operation::VCmpxLtU64 | Operation::VCmpxNeI16 | Operation::VCmpxNeI32 | Operation::VCmpxNeI64 | Operation::VCmpxNeU16 | Operation::VCmpxNeU32 | Operation::VCmpxNeU64 | Operation::VCmpxNeqF16 | Operation::VCmpxNeqF32 | Operation::VCmpxNeqF64 | Operation::VCmpxNgeF16 | Operation::VCmpxNgeF32 | Operation::VCmpxNgeF64 | Operation::VCmpxNgtF16 | Operation::VCmpxNgtF32 | Operation::VCmpxNgtF64 | Operation::VCmpxNleF16 | Operation::VCmpxNleF32 | Operation::VCmpxNleF64 | Operation::VCmpxNlgF16 | Operation::VCmpxNlgF32 | Operation::VCmpxNlgF64 | Operation::VCmpxNltF16 | Operation::VCmpxNltF32 | Operation::VCmpxNltF64 | Operation::VCmpxOF16 | Operation::VCmpxOF32 | Operation::VCmpxOF64 | Operation::VCmpxTI32 | Operation::VCmpxTI64 | Operation::VCmpxTU32 | Operation::VCmpxTU64 | Operation::VCmpxTruF16 | Operation::VCmpxTruF32 | Operation::VCmpxTruF64 | Operation::VCmpxUF16 | Operation::VCmpxUF32 | Operation::VCmpxUF64) {
+            if opcode.writes_exec_compare() {
                 w.extend(mask(EXEC));
             } else if let Some(d) = &v.dst {
                 if dst_indexed {
@@ -1981,6 +1978,10 @@ fn effects(
                     if let Some(d) = &v.dst {
                         indexed(d, &mut r)?;
                     }
+                    // Overlapping ranges are one register write, not two
+                    // different SSA definitions for the same dword.
+                    w.sort_unstable();
+                    w.dedup();
                 }
                 Operation::VDivFmasF32 | Operation::VDivFmasF64 => r.extend(mask(VCC)),
                 _ => {}
@@ -2268,6 +2269,23 @@ mod nte2_scalar_ssa_regression_tests {
             let words=[0x877c_ff00u32,mask,mov,0xbf81_0000];
             let code:Vec<u8>=words.into_iter().flat_map(u32::to_le_bytes).collect();
             assert!(matches!(build(&code,false,16),Err(ShaderError::Unsupported{..})));
+        }
+    }
+
+    #[test]
+    fn vector_relative_swap_defines_each_overlapping_register_once() {
+        for (opcode,swap) in [(0x48u32,false),(0x68,true)] {
+            let words=[0x7e00_0000|(5<<17)|(opcode<<9)|(256+7),0xbf81_0000];
+            let bytes:Vec<u8>=words.into_iter().flat_map(u32::to_le_bytes).collect();
+            let p=build(&bytes,false,16).expect("relative VGPR operation");
+            let i=&p.blocks[0].insts[0];
+            let op=i.machine.operation().vector_relative_move().unwrap();
+            assert_eq!(op.swap,swap);
+            assert!(op.split);
+            assert_eq!(i.writes.iter().map(|r|r.0).collect::<Vec<_>>(),
+                (5..16).map(Reg::V).collect::<Vec<_>>());
+            assert!(i.read(Reg::S(M0)).is_some());
+            assert!((5..16).all(|r|i.read(Reg::V(r)).is_some()));
         }
     }
 

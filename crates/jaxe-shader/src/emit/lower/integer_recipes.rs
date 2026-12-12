@@ -600,3 +600,26 @@ fn quad_mask_pair<E:Scalar32Emitter>(e:&mut E,lo:E::Word,hi:E::Word)->E::Word {
     let hi=e.bin(Bin::Shl,hi,eight);
     e.bin(Bin::Or,lo,hi)
 }
+
+
+/// Separate M0 source and destination indices for split relative moves.
+fn relative_indices<E:Scalar32Emitter>(e:&mut E,m0:E::Word,source:bool,destination:bool,split:bool)->(E::Word,E::Word) {
+    let zero=e.word(0);
+    if split {
+        let mask=e.word(1023);let shift=e.word(16);
+        let si=e.bin(Bin::And,m0,mask);
+        let upper=e.bin(Bin::LShr,m0,shift);
+        let di=e.bin(Bin::And,upper,mask);
+        (if source{si}else{zero},if destination{di}else{zero})
+    }else{(if source{m0}else{zero},if destination{m0}else{zero})}
+}
+
+/// Read-before-write swap semantics, also valid for aliased destinations.
+/// The selected source and destination values were captured beforehand.
+fn relative_write_word<E:Scalar32Emitter>(e:&mut E,old:E::Word,si:E::Word,di:E::Word,
+    source_offset:Option<E::Word>,dest_offset:Option<E::Word>,source:E::Word,other:Option<E::Word>)->E::Word {
+    let mut value=old;
+    if let Some(offset)=dest_offset {value=indexed_word(e,di,offset,source,value);}
+    if let (Some(offset),Some(other))=(source_offset,other) {value=indexed_word(e,si,offset,other,value);}
+    value
+}

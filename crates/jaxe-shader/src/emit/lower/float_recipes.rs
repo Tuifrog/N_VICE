@@ -445,7 +445,7 @@ fn half_float_recipe(op:Operation)->Option<(Float32Op,usize,bool)> {
         Operation::VMaxF16|Operation::VPkMaxF16=>(Max,2,false),
         Operation::VMinF16|Operation::VPkMinF16=>(Min,2,false),
         Operation::VFmaF16|Operation::VPkFmaF16=>(Fma,3,false),
-        Operation::VFmacF16=>(Fma,2,true),
+        Operation::VFmacF16|Operation::VPkFmacF16=>(Fma,2,true),
         Operation::VMax3F16=>(Max3,3,false),
         Operation::VMin3F16=>(Min3,3,false),
         Operation::VMed3F16=>(Med3,3,false),
@@ -726,8 +726,8 @@ impl IntFloatConversion {
                     a=l.s.m.bin(c,Bin::Add,a,half);
                 }
                 if floor {a=l.unary(27,a);}
-                let op=if unsigned{Cast::FpToUi}else{Cast::FpToSi};
-                let r=l.s.m.cast(c,op,a,l.s.t.i32);
+                let bits=l.as_int(a);
+                let r=f32_to_int_word(&mut Scalar32Dxil {module:&mut l.s.m,block:c},bits,unsigned);
                 l.write_i(inst,r,guard)
             }
             Self::IntToFloat{signed,byte}=>{
@@ -804,4 +804,47 @@ fn norm16_word<E:Scalar32Emitter>(e:&mut E,h:E::Word,signed:bool)->E::Word {
         };
         let m16 = e.word(0xFFFF);
         e.bin(Bin::And, r, m16)
+}
+
+
+/// RDNA2 saturating float-to-integer conversion. Work on the raw
+/// IEEE-754 word: no out-of-range FP-to-int cast or invalid shift is
+/// emitted, including on NaNs, infinities and denormals.
+fn f32_to_int_word<E:Scalar32Emitter>(e:&mut E,bits:E::Word,unsigned:bool)->E::Word {
+    let zero=e.word(0);let mag_mask=e.word(0x7fffffff);
+    let mag=e.bin(Bin::And,bits,mag_mask);
+    let negative=e.cmp(pred::SLT,bits,zero);
+    let inf=e.word(0x7f800000);
+    let nan=e.cmp(pred::IUGT,mag,inf);
+    let k23=e.word(23);let exp=e.bin(Bin::LShr,mag,k23);
+    let mant_mask=e.word(0x007fffff);let hidden=e.word(0x00800000);
+    let mant=e.bin(Bin::And,mag,mant_mask);
+    let mant=e.bin(Bin::Or,mant,hidden);
+    let pivot=e.word(150);let shift_mask=e.word(31);
+    let right=e.bin(Bin::Sub,pivot,exp);
+    let right=e.bin(Bin::And,right,shift_mask);
+    let left=e.bin(Bin::Sub,exp,pivot);
+    let left=e.bin(Bin::And,left,shift_mask);
+    let small=e.bin(Bin::LShr,mant,right);
+    let large=e.bin(Bin::Shl,mant,left);
+    let rightward=e.cmp(pred::IULT,exp,pivot);
+    let value=e.select(rightward,small,large);
+    let one=e.word(0x3f800000);
+    let tiny=e.cmp(pred::IULT,mag,one);
+    let value=e.select(tiny,zero,value);
+    let value=if unsigned {
+        let limit=e.word(0x4f800000);let max=e.word(u32::MAX);
+        let overflow=e.cmp(pred::IUGE,mag,limit);
+        let value=e.select(overflow,max,value);
+        e.select(negative,zero,value)
+    }else{
+        let limit=e.word(0x4f000000);
+        let max=e.word(0x7fffffff);let min=e.word(0x80000000);
+        let overflow=e.cmp(pred::IUGE,mag,limit);
+        let neg=e.bin(Bin::Sub,zero,value);
+        let value=e.select(negative,neg,value);
+        let saturated=e.select(negative,min,max);
+        e.select(overflow,saturated,value)
+    };
+    e.select(nan,zero,value)
 }

@@ -701,7 +701,7 @@ pub(super) fn ds_pair(name: &str) -> bool {
 
 /// Arithmetic operand widths are determined once by opcode identity, not by
 /// splitting mnemonic strings or allocating temporary token vectors.
-fn salu_dwords(opcode: Operation) -> (u8,u8,u8) {
+pub(crate) fn salu_dwords(opcode: Operation) -> (u8,u8,u8) {
     match opcode {
         Operation::SAndB64
         | Operation::SAndSaveexecB64

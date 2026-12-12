@@ -203,7 +203,7 @@ impl<'a> Lower<'a> {
     fn valu16(&mut self, inst: &Inst, opcode: Operation, guard: Option<V>) -> Option<Result<(), Why>> {
         // Ordinary half operations only: packed dispatch owns its own
         // source modifiers and destination layout.
-        if matches!(opcode,Operation::VPkAddF16|Operation::VPkMulF16|Operation::VPkMinF16|Operation::VPkMaxF16|Operation::VPkFmaF16
+        if matches!(opcode,Operation::VPkAddF16|Operation::VPkMulF16|Operation::VPkMinF16|Operation::VPkMaxF16|Operation::VPkFmaF16|Operation::VPkFmacF16
             |Operation::VPkAddU16|Operation::VPkAddI16|Operation::VPkSubU16|Operation::VPkSubI16|Operation::VPkMulLoU16
             |Operation::VPkMadU16|Operation::VPkMadI16|Operation::VPkLshlrevB16|Operation::VPkLshrrevB16|Operation::VPkAshrrevI16
             |Operation::VPkMaxU16|Operation::VPkMinU16|Operation::VPkMaxI16|Operation::VPkMinI16) {
@@ -377,7 +377,7 @@ impl<'a> Lower<'a> {
         let float_recipe=half_float_recipe(opcode);
         let int_recipe=HalfIntOp::decode(opcode);
         let float=float_recipe.is_some();
-        let n=if let Some((_,n,false))=float_recipe {n}
+        let n=if let Some((_,n,_))=float_recipe {n}
             else if let Some((_,n))=int_recipe {n}
             else {return Err("a packed 16-bit operation");};
         if v.omod != 0 || !float && (v.clamp || v.neg != 0 || v.neg_hi != 0) {
@@ -385,11 +385,29 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let f32t = self.s.t.f32;
+        let accumulator=if float_recipe.is_some_and(|(_,_,acc)|acc) {
+            // VOP2 packed FMAC has an implicit third source (the old
+            // destination), with fixed low/high selection.
+            if v.sdwa.is_some()||v.dpp.is_some()||v.abs!=0||v.neg!=0||v.neg_hi!=0||v.omod!=0 {
+                return Err("modifiers on packed FMAC");
+            }
+            let Some(Operand::Vector{reg,..})=v.dst else{return Err("a packed accumulator");};
+            Some(self.i32_of(inst.read(Reg::V(reg)).ok_or("an unread packed accumulator")?)?)
+        }else{None};
         let mut halves=[None;2];
         for (half,high) in [false,true].into_iter().enumerate() {
             let mut xs=[None;3];
             for k in 0..n {
-                let h = self.packed_src(inst, k, high, float)?;
+                let h = if accumulator.is_some() {
+                    let source=v.src.get(k).ok_or("a packed FMAC source")?;
+                    // A register operand is an entire packed word.
+                    // Leave ambiguous special inline FP constants refused.
+                    if matches!(source,Operand::Const(240..=248)) {return Err("an inline packed FMAC constant");}
+                    let x=self.operand(inst,source)?;
+                    let x=if high {let sh=self.s.m.i32(16);self.s.m.bin(c,Bin::LShr,x,sh)}else{x};
+                    let mask=self.s.m.i32(0xffff);
+                    self.s.m.bin(c,Bin::And,x,mask)
+                }else{self.packed_src(inst,k,high,float)?};
                 if float {
                     let mut f = self
                         .s
@@ -403,6 +421,12 @@ impl<'a> Lower<'a> {
                 } else {
                     xs[k]=Some(h);
                 }
+            }
+            if let Some(x)=accumulator {
+                let x=if high {let sh=self.s.m.i32(16);self.s.m.bin(c,Bin::LShr,x,sh)}else{x};
+                let mask=self.s.m.i32(0xffff);
+                let x=self.s.m.bin(c,Bin::And,x,mask);
+                xs[2]=Some(self.s.op(c,"legacyF16ToF32",Attr::ReadNone,f32t,131,&[x]));
             }
             let a=xs[0].expect("packed first operand");
             let b=xs[1].expect("packed second operand");

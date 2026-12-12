@@ -120,7 +120,8 @@ impl<'a> Lower<'a> {
             self.set(scc, Val::Bit(r));
             return Ok(());
         }
-        let wide = matches!(opcode, Operation::SAndB64 | Operation::SAndSaveexecB64 | Operation::SAndn1SaveexecB64 | Operation::SAndn1WrexecB64 | Operation::SAndn2B64 | Operation::SAndn2SaveexecB64 | Operation::SAndn2WrexecB64 | Operation::SBcnt0I32B64 | Operation::SBcnt1I32B64 | Operation::SBfmB64 | Operation::SBitcmp0B64 | Operation::SBitcmp1B64 | Operation::SBitset0B64 | Operation::SBitset1B64 | Operation::SBrevB64 | Operation::SCallB64 | Operation::SCmovB64 | Operation::SCselectB64 | Operation::SFf0I32B64 | Operation::SFf1I32B64 | Operation::SFlbitI32B64 | Operation::SGetpcB64 | Operation::SLshlB64 | Operation::SLshrB64 | Operation::SMovB64 | Operation::SMovreldB64 | Operation::SMovrelsB64 | Operation::SNandB64 | Operation::SNandSaveexecB64 | Operation::SNorB64 | Operation::SNorSaveexecB64 | Operation::SNotB64 | Operation::SOrB64 | Operation::SOrSaveexecB64 | Operation::SOrn1SaveexecB64 | Operation::SOrn2B64 | Operation::SOrn2SaveexecB64 | Operation::SQuadmaskB64 | Operation::SRfeB64 | Operation::SSetpcB64 | Operation::SSwappcB64 | Operation::SWqmB64 | Operation::SXnorB64 | Operation::SXnorSaveexecB64 | Operation::SXorB64 | Operation::SXorSaveexecB64) || matches!(opcode, Operation::SBfeU64 | Operation::SCmpEqU64 | Operation::SCmpLgU64) || matches!(opcode, Operation::SAshrI64 | Operation::SBfeI64 | Operation::SFlbitI32I64 | Operation::SBitreplicateB64B32);
+        let (dst_words,src0_words,src1_words)=crate::gfx10::salu_dwords(opcode);
+        let wide=dst_words==2||src0_words==2||src1_words==2;
         if wide {
             let hi = dst_code.and_then(|c| inst.write(Reg::S(c + 1)));
             let nonzero = |l: &mut Self, a: V, b: V| {
@@ -465,14 +466,7 @@ impl<'a> Lower<'a> {
         let m0=self.i32_of(inst.reads[boundary].1)?;
         let c=self.cur;
         let zero=self.s.m.i32(0);
-        let (si,di)=if op.split {
-            let mask=self.s.m.i32(1023);
-            let shift=self.s.m.i32(16);
-            let si=self.s.m.bin(c,Bin::And,m0,mask);
-            let hi=self.s.m.bin(c,Bin::LShr,m0,shift);
-            let di=self.s.m.bin(c,Bin::And,hi,mask);
-            (si,di)
-        } else {(if op.source {m0}else{zero},if op.destination {m0}else{zero})};
+        let (si,di)=relative_indices(&mut Scalar32Dxil {module:&mut self.s.m,block:c},m0,op.source,op.destination,op.split);
         let mut result=[zero;2];
         for (n,pair) in sources.chunks_exact(width).enumerate() {
             let Reg::S(base)=pair[0].0 else{return Err("a non-scalar relative source");};
@@ -517,12 +511,27 @@ impl<'a> Lower<'a> {
         carry32(&mut Scalar32Dxil { module: &mut self.s.m, block: c }, add, a, b, cin)
     }
 
+    /// A mask-derived SCC must be reduced across the console wave,
+    /// not substituted with the current lane's bit. Only materialize it
+    /// at a direct use in the defining block, under the existing
+    /// scc_some wave-transport restrictions; joins use their own path.
+    fn scalar_condition_value(&mut self,v:Value)->Result<V,Why> {
+        match self.get(v) {
+            Ok(Val::Bit(x))=>Ok(x),
+            Err(_) if self.def_block.get(&v)==Some(&self.cur_ir)
+                && self.x.st.scc_some.contains_key(&v) => {
+                let x=self.scc_some(v)?;
+                self.set(Some(v),Val::Bit(x));
+                Ok(x)
+            }
+            Err(why)=>Err(why),
+            _=>Err("SCC without a value"),
+        }
+    }
+
     fn scc_in(&mut self, inst: &Inst) -> Result<V, Why> {
         let v = inst.read(Reg::Scc).ok_or("an unread SCC")?;
-        match self.get(v)? {
-            Val::Bit(x) => Ok(x),
-            _ => Err("SCC without a value"),
-        }
+        self.scalar_condition_value(v)
     }
 
 }
@@ -1368,6 +1377,47 @@ mod nte2_scalar_production_tests {
             assert_eq!(quad_mask_word(&mut Cpu,seed),compressed);
             assert_eq!(whole_quad_word(&mut Cpu,seed),expanded);
         }
+    }
+
+    #[test]
+    fn saturating_f32_integer_conversion_matches_native_cast() {
+        for sign in [0,0x80000000u32] {
+            for exp in 0..256u32 {
+                for mant in [0,1,0x3fffff,0x7ffffe,0x7fffff] {
+                    let bits=sign|(exp<<23)|mant;
+                    let value=f32::from_bits(bits);
+                    assert_eq!(f32_to_int_word(&mut Cpu,bits,false),value as i32 as u32);
+                    assert_eq!(f32_to_int_word(&mut Cpu,bits,true),value as u32);
+                }
+            }
+        }
+        let mut seed=0x6a09e667u32;
+        for _ in 0..65536 {
+            seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let value=f32::from_bits(seed);
+            assert_eq!(f32_to_int_word(&mut Cpu,seed,false),value as i32 as u32);
+            assert_eq!(f32_to_int_word(&mut Cpu,seed,true),value as u32);
+        }
+    }
+
+    #[test]
+    fn relative_split_indices_and_alias_safe_writes_match_register_file() {
+        for src in 0..16u32 {for dst in 0..16u32 {
+            for so in 0..16-src {for di in 0..16-dst {
+                let m0=(di<<16)|so|0xfc00_fc00;
+                let (si,di_word)=relative_indices(&mut Cpu,m0,true,true,true);
+                assert_eq!((si,di_word),(so,di));
+                let mut regs=std::array::from_fn::<_,16,_>(|i|i as u32*17+3);
+                let original=regs;
+                regs.swap((src+so)as usize,(dst+di)as usize);
+                for (r,&old) in original.iter().enumerate() {
+                    let r=r as u32;
+                    let got=relative_write_word(&mut Cpu,old,si,di_word,r.checked_sub(src),r.checked_sub(dst),
+                        original[(src+so)as usize],Some(original[(dst+di)as usize]));
+                    assert_eq!(got,regs[r as usize]);
+                }
+            }}
+        }}
     }
 
     #[test]
