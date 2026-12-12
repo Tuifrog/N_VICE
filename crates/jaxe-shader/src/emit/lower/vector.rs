@@ -92,78 +92,15 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let lane = self.lane_index();
         let k = |l: &mut Self, n: u32| l.s.m.i32(n);
-        let (sixteen_mask, low) = (k(self, !15), k(self, 15));
-        let row = self.s.m.bin(c, Bin::And, lane, sixteen_mask);
-        let pos = self.s.m.bin(c, Bin::And, lane, low);
-        // Source lane, and whether it lies in the row.
-        let (src, inside, masks, zero) = match dpp {
-            Dpp::Lanes { sel, .. } => {
-                let (seven, not7, three) = (k(self, 7), k(self, !7), k(self, 3));
-                let p = self.s.m.bin(c, Bin::And, lane, seven);
-                let sh = self.s.m.bin(c, Bin::Mul, p, three);
-                let sel = k(self, sel);
-                let pick = self.s.m.bin(c, Bin::LShr, sel, sh);
-                let pick = self.s.m.bin(c, Bin::And, pick, seven);
-                let base = self.s.m.bin(c, Bin::And, lane, not7);
-                (self.s.m.bin(c, Bin::Or, base, pick), None, None, false)
-            }
-            Dpp::Row {
-                ctrl,
-                row_mask,
-                bank_mask,
-                bound_ctrl,
-                ..
-            } => {
-                let n = u32::from(ctrl & 15);
-                let (src, inside) = match ctrl {
-                    0..=0xFF => {
-                        let (three, one, not3) = (k(self, 3), k(self, 1), k(self, !3));
-                        let p = self.s.m.bin(c, Bin::And, lane, three);
-                        let sh = self.s.m.bin(c, Bin::Shl, p, one);
-                        let perm = k(self, u32::from(ctrl));
-                        let pick = self.s.m.bin(c, Bin::LShr, perm, sh);
-                        let pick = self.s.m.bin(c, Bin::And, pick, three);
-                        let base = self.s.m.bin(c, Bin::And, lane, not3);
-                        (self.s.m.bin(c, Bin::Or, base, pick), None)
-                    }
-                    0x101..=0x10F | 0x111..=0x11F => {
-                        let nn = k(self, n);
-                        let left = ctrl < 0x110;
-                        let (op, p) = if left {
-                            (Bin::Add, pred::IULT)
-                        } else {
-                            (Bin::Sub, pred::IUGE)
-                        };
-                        let s = self.s.m.bin(c, op, lane, nn);
-                        // Left: pos + n < 16; right: pos >= n.
-                        let bound = if left { k(self, 16 - n) } else { nn };
-                        (s, Some(self.s.m.cmp(c, p, pos, bound)))
-                    }
-                    0x121..=0x12F => {
-                        let nn = k(self, n);
-                        let t = self.s.m.bin(c, Bin::Sub, pos, nn);
-                        let t = self.s.m.bin(c, Bin::And, t, low);
-                        (self.s.m.bin(c, Bin::Or, row, t), None)
-                    }
-                    0x140 | 0x141 => {
-                        let m = k(self, if ctrl == 0x140 { 15 } else { 7 });
-                        let t = self.s.m.bin(c, Bin::Xor, lane, m);
-                        (t, None)
-                    }
-                    0x150..=0x15F => {
-                        let nn = k(self, n);
-                        (self.s.m.bin(c, Bin::Or, row, nn), None)
-                    }
-                    0x160..=0x16F => {
-                        let nn = k(self, n);
-                        (self.s.m.bin(c, Bin::Xor, lane, nn), None)
-                    }
-                    _ => return Err("a DPP lane pattern"),
-                };
-                let masks = (row_mask != 0xF || bank_mask != 0xF).then_some((row_mask, bank_mask));
-                (src, inside, masks, bound_ctrl)
+        let (pattern,masks,zero)=match dpp {
+            Dpp::Lanes {sel,..}=>(DppPattern::Packed8(sel),None,false),
+            Dpp::Row {ctrl,row_mask,bank_mask,bound_ctrl,..}=>{
+                let pattern=DppPattern::row(ctrl).ok_or("a DPP lane pattern")?;
+                let masks=(row_mask!=0xf||bank_mask!=0xf).then_some((row_mask,bank_mask));
+                (pattern,masks,bound_ctrl)
             }
         };
+        let (src,inside)=pattern.emit(&mut Scalar32Dxil {module:&mut self.s.m,block:c},lane);
         let mut r = if let Some(pick) = pixel_quad {
             self.quad_read(x, pick)
         } else if mesh_quad {
@@ -181,19 +118,7 @@ impl<'a> Lower<'a> {
             }
         }
         if let Some((rows, banks)) = masks {
-            // Row (16 lanes) and bank (4 lanes of a row) write masks.
-            let (four, two, three) = (k(self, 4), k(self, 2), k(self, 3));
-            let ri = self.s.m.bin(c, Bin::LShr, lane, four);
-            let ri = self.s.m.bin(c, Bin::And, ri, three);
-            let bi = self.s.m.bin(c, Bin::LShr, lane, two);
-            let bi = self.s.m.bin(c, Bin::And, bi, three);
-            let (rm, bm) = (k(self, u32::from(rows)), k(self, u32::from(banks)));
-            let rb = self.s.m.bin(c, Bin::LShr, rm, ri);
-            let bb = self.s.m.bin(c, Bin::LShr, bm, bi);
-            let both = self.s.m.bin(c, Bin::And, rb, bb);
-            let (one, z) = (k(self, 1), k(self, 0));
-            let both = self.s.m.bin(c, Bin::And, both, one);
-            let on = self.s.m.cmp(c, pred::NE, both, z);
+            let on=dpp_write_mask(&mut Scalar32Dxil {module:&mut self.s.m,block:c},lane,rows,banks);
             enable = Some(match enable {
                 Some(e) => self.s.m.bin(c, Bin::And, e, on),
                 None => on,
@@ -609,10 +534,11 @@ impl<'a> Lower<'a> {
             | Operation::VSubCoCiU32 | Operation::VSubrevCoCiU32 => {
                 // The carry (borrow) out is a lane mask: this lane's bit.
                 let (mut a, mut bb) = (s(self, 0)?, s(self, 1)?);
-                if matches!(opcode, Operation::VSubrevCoCiU32 | Operation::VSubrevCoU32 | Operation::VSubrevF16 | Operation::VSubrevF32 | Operation::VSubrevNcU32) {
+                let recipe=VectorCarry::decode(opcode).expect("vector carry recipe");
+                if recipe.reverse {
                     std::mem::swap(&mut a, &mut bb);
                 }
-                let cin = if matches!(opcode, Operation::VAddCoCiU32 | Operation::VSubCoCiU32 | Operation::VSubrevCoCiU32) {
+                let cin = if recipe.incoming {
                     let m = match v.src.get(2) {
                         Some(&Operand::Scalar { code, .. }) => inst.read(Reg::S(code)),
                         _ => None,
@@ -624,7 +550,7 @@ impl<'a> Lower<'a> {
                 } else {
                     None
                 };
-                let (r, carry) = self.add_sub_carry(c, matches!(opcode, Operation::VAdd3U32 | Operation::VAddCoCiU32 | Operation::VAddCoU32 | Operation::VAddF16 | Operation::VAddF32 | Operation::VAddF64 | Operation::VAddLshlU32 | Operation::VAddNcI16 | Operation::VAddNcI32 | Operation::VAddNcU16 | Operation::VAddNcU32), a, bb, cin);
+                let (r,carry)=self.add_sub_carry(c,recipe.add,a,bb,cin);
                 int(self, r)?;
                 if let Some(Operand::Scalar { code, .. }) = v.carry
                     && let Some(w) = inst.write(Reg::S(code))
@@ -792,12 +718,7 @@ impl<'a> Lower<'a> {
                         let has = self.s.m.cast(c, Cast::ZExt, any, i32t);
                         let (lo_has, hi_has) = self.exchange_halves(c, has);
                         let (lo, hi) = self.exchange_halves(c, mine);
-                        let z = self.s.m.i32(0);
-                        let in_lo = self.s.m.cmp(c, pred::NE, lo_has, z);
-                        let in_hi = self.s.m.cmp(c, pred::NE, hi_has, z);
-                        // neither half has a lane in EXEC: the console reads lane 0
-                        let hi = self.s.m.select(c, in_hi, hi, lo);
-                        self.s.m.select(c, in_lo, lo, hi)
+                        first_active_half(&mut Scalar32Dxil {module:&mut self.s.m,block:c},lo,hi,lo_has,hi_has)
                     }
                 } else {
                     mine

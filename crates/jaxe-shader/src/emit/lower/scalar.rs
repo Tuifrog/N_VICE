@@ -1042,6 +1042,72 @@ mod nte2_scalar_production_tests {
     }
 
     #[test]
+    fn dpp_patterns_and_write_masks_match_guest_lane_formulas() {
+        for lane in 0..64u32 {
+            for ctrl in 0..=0x1ffu16 {
+                let n=u32::from(ctrl&15);
+                let pos=lane&15;
+                let row=lane&!15;
+                let expected=match ctrl {
+                    0..=0xff=>Some(((lane&!3)|((u32::from(ctrl)>>(2*(lane&3)))&3),None)),
+                    0x101..=0x10f=>Some((lane+n,Some(pos+n<16))),
+                    0x111..=0x11f=>Some((lane.wrapping_sub(n),Some(pos>=n))),
+                    0x121..=0x12f=>Some((row|(pos.wrapping_sub(n)&15),None)),
+                    0x140=>Some((lane^15,None)),
+                    0x141=>Some((lane^7,None)),
+                    0x150..=0x15f=>Some((row|n,None)),
+                    0x160..=0x16f=>Some((lane^n,None)),
+                    _=>None,
+                };
+                assert_eq!(DppPattern::row(ctrl).map(|p|p.emit(&mut Cpu,lane)),expected);
+            }
+            for rows in 0..16u8 {for banks in 0..16u8 {
+                let expected=(rows&(1<<(lane/16)))!=0&&(banks&(1<<((lane%16)/4)))!=0;
+                assert_eq!(dpp_write_mask(&mut Cpu,lane,rows,banks),expected);
+            }}
+            for sel in [0,0xffffff,0x00fac688,0x00543210] {
+                let expected=(lane&!7)|((sel>>(3*(lane&7)))&7);
+                assert_eq!(DppPattern::Packed8(sel).emit(&mut Cpu,lane),(expected,None));
+            }
+        }
+        for lo_has in [0,1,2] {for hi_has in [0,1,2] {
+            assert_eq!(first_active_half(&mut Cpu,17,29,lo_has,hi_has),
+                if lo_has!=0||hi_has==0 {17}else{29});
+        }}
+    }
+
+    #[test]
+    fn vector_carry_dispatch_covers_all_six_forms() {
+        for (opcode,add,reverse,incoming) in [
+            (Operation::VAddCoU32,true,false,false),
+            (Operation::VAddCoCiU32,true,false,true),
+            (Operation::VSubCoU32,false,false,false),
+            (Operation::VSubCoCiU32,false,false,true),
+            (Operation::VSubrevCoU32,false,true,false),
+            (Operation::VSubrevCoCiU32,false,true,true),
+        ] {
+            let op=VectorCarry::decode(opcode).unwrap();
+            assert_eq!((op.add,op.reverse,op.incoming),(add,reverse,incoming));
+            for a in [0,1,0x7fffffff,0x80000000,u32::MAX] {
+                for b in [0,1,0x7fffffff,0x80000000,u32::MAX] {
+                    for cin in [false,true] {
+                        let (a,b)=if op.reverse{(b,a)}else{(a,b)};
+                        let extra=u64::from(incoming&&cin);
+                        let expected=if add {
+                            let sum=u64::from(a)+u64::from(b)+extra;
+                            (sum as u32,sum>u64::from(u32::MAX))
+                        }else{
+                            let rhs=u64::from(b)+extra;
+                            (u64::from(a).wrapping_sub(rhs) as u32,u64::from(a)<rhs)
+                        };
+                        assert_eq!(carry32(&mut Cpu,op.add,a,b,op.incoming.then_some(cin)),expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn operations_outside_word_local_recipe() {
         for name in ["s_addc_u32","s_cselect_b32","s_mov_b64","s_and_saveexec_b64","s_barrier","v_add_u32"] {
             assert!(Scalar32Op::decode(Operation::from_mnemonic(name)).is_none());

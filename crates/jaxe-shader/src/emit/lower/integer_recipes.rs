@@ -409,3 +409,21 @@ fn indexed_word<E:Scalar32Emitter>(e:&mut E,index:E::Word,target:E::Word,new:E::
     let selected=e.cmp(pred::EQ,index,target);
     e.select(selected,new,old)
 }
+
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct VectorCarry {add:bool,reverse:bool,incoming:bool}
+impl VectorCarry {
+    fn decode(op:Operation)->Option<Self> {
+        let (add,reverse,incoming)=match op {
+            Operation::VAddCoU32=>(true,false,false),
+            Operation::VAddCoCiU32=>(true,false,true),
+            Operation::VSubCoU32=>(false,false,false),
+            Operation::VSubCoCiU32=>(false,false,true),
+            Operation::VSubrevCoU32=>(false,true,false),
+            Operation::VSubrevCoCiU32=>(false,true,true),
+            _=>return None,
+        };
+        Some(Self{add,reverse,incoming})
+    }
+}

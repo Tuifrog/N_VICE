@@ -746,3 +746,97 @@ fn lane_mask_word<E:Scalar32Emitter>(e:&mut E,lane:E::Word,lo:E::Word,hi:Option<
     } else {lo};
     word_bit(e,word,lane,true)
 }
+
+
+/// DPP lane addressing is independent of the host wave transport. Keep
+/// guest controls typed; only the caller decides between quad and wave reads.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum DppPattern {
+    Packed8(u32), Quad(u32), RowShift{left:bool,count:u32},
+    RowRotate(u32), Xor(u32), Broadcast(u32),
+}
+impl DppPattern {
+    fn row(ctrl:u16)->Option<Self> {
+        let count=u32::from(ctrl&15);
+        Some(match ctrl {
+            0..=0xff=>Self::Quad(u32::from(ctrl)),
+            0x101..=0x10f=>Self::RowShift{left:true,count},
+            0x111..=0x11f=>Self::RowShift{left:false,count},
+            0x121..=0x12f=>Self::RowRotate(count),
+            0x140=>Self::Xor(15),
+            0x141=>Self::Xor(7),
+            0x150..=0x15f=>Self::Broadcast(count),
+            0x160..=0x16f=>Self::Xor(count),
+            _=>return None,
+        })
+    }
+    fn emit<E:Scalar32Emitter>(self,e:&mut E,lane:E::Word)->(E::Word,Option<E::Condition>) {
+        let k15=e.word(15);
+        let not15=e.word(!15u32);
+        let row=e.bin(Bin::And,lane,not15);
+        let pos=e.bin(Bin::And,lane,k15);
+        match self {
+            Self::Packed8(sel)|Self::Quad(sel)=>{
+                let packed=matches!(self,Self::Packed8(_));
+                let width=if packed {3}else{2};
+                let mask=if packed {7}else{3};
+                let m=e.word(mask);
+                let not_m=e.word(!mask);
+                let p=e.bin(Bin::And,lane,m);
+                let width=e.word(if packed {width}else{1});
+                let shift=e.bin(if packed {Bin::Mul}else{Bin::Shl},p,width);
+                let selector=e.word(sel);
+                let picked=e.bin(Bin::LShr,selector,shift);
+                let picked=e.bin(Bin::And,picked,m);
+                let base=e.bin(Bin::And,lane,not_m);
+                (e.bin(Bin::Or,base,picked),None)
+            }
+            Self::RowShift{left,count}=>{
+                let n=e.word(count);
+                let src=e.bin(if left {Bin::Add}else{Bin::Sub},lane,n);
+                let bound=if left {e.word(16-count)}else{n};
+                let inside=e.cmp(if left {pred::IULT}else{pred::IUGE},pos,bound);
+                (src,Some(inside))
+            }
+            Self::RowRotate(count)=>{
+                let n=e.word(count);
+                let p=e.bin(Bin::Sub,pos,n);
+                let p=e.bin(Bin::And,p,k15);
+                (e.bin(Bin::Or,row,p),None)
+            }
+            Self::Xor(mask)=>{
+                let mask=e.word(mask);
+                (e.bin(Bin::Xor,lane,mask),None)
+            }
+            Self::Broadcast(index)=>{
+                let index=e.word(index);
+                (e.bin(Bin::Or,row,index),None)
+            }
+        }
+    }
+}
+
+fn dpp_write_mask<E:Scalar32Emitter>(e:&mut E,lane:E::Word,rows:u8,banks:u8)->E::Condition {
+    let four=e.word(4);let two=e.word(2);let three=e.word(3);
+    let ri=e.bin(Bin::LShr,lane,four);
+    let ri=e.bin(Bin::And,ri,three);
+    let bi=e.bin(Bin::LShr,lane,two);
+    let bi=e.bin(Bin::And,bi,three);
+    let rm=e.word(u32::from(rows));let bm=e.word(u32::from(banks));
+    let rb=e.bin(Bin::LShr,rm,ri);
+    let bb=e.bin(Bin::LShr,bm,bi);
+    let both=e.bin(Bin::And,rb,bb);
+    let one=e.word(1);let zero=e.word(0);
+    let both=e.bin(Bin::And,both,one);
+    e.cmp(pred::NE,both,zero)
+}
+
+/// First active console half wins. If neither is active, the low half
+/// supplies lane zero as in the previous implementation.
+fn first_active_half<E:Scalar32Emitter>(e:&mut E,lo:E::Word,hi:E::Word,lo_has:E::Word,hi_has:E::Word)->E::Word {
+    let zero=e.word(0);
+    let in_lo=e.cmp(pred::NE,lo_has,zero);
+    let in_hi=e.cmp(pred::NE,hi_has,zero);
+    let upper=e.select(in_hi,hi,lo);
+    e.select(in_lo,lo,upper)
+}
