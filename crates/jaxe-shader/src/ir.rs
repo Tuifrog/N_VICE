@@ -2051,6 +2051,28 @@ mod nte2_scalar_ssa_regression_tests {
     }
 
     #[test]
+    fn quad_scalar_ops_define_scc_and_correct_word_widths() {
+        for (code,op,width) in [
+            (9u32,Operation::SWqmB32,1u8),
+            (10,Operation::SWqmB64,2),
+            (44,Operation::SQuadmaskB32,1),
+            (45,Operation::SQuadmaskB64,2),
+        ] {
+            let p=decoded(0xbe84_0006|(code<<8));
+            let i=p.blocks.iter().flat_map(|b|b.insts.iter())
+                .find(|i|i.machine.operation()==op).expect("quad scalar operation");
+            assert!(i.write(Reg::Scc).is_some());
+            assert!(i.read(Reg::Scc).is_none());
+            for k in 0..width {
+                assert!(i.read(Reg::S(6+k)).is_some());
+                assert!(i.write(Reg::S(4+k)).is_some());
+            }
+            assert!(i.read(Reg::S(6+width)).is_none());
+            assert!(i.write(Reg::S(4+width)).is_none());
+        }
+    }
+
+    #[test]
     fn scalar_pack_and_reverse_do_not_define_scc() {
         for (word,op,width) in [
             (0x8000_0000u32|(0x32<<23)|(4<<16)|(7<<8)|6,Operation::SPackLlB32B16,1u8),

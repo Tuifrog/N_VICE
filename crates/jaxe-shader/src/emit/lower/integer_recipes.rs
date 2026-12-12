@@ -556,3 +556,47 @@ impl<'a> Lower<'a> {
         self.s.m.select(c,keep,result,t)
     }
 }
+
+
+/// Mark the least significant bit in each nibble that contains any
+/// active pixel. The caller may compress these bits or expand the quads.
+fn quad_low_bits<E:Scalar32Emitter>(e:&mut E,word:E::Word)->E::Word {
+    let one=e.word(1);
+    let two=e.word(2);
+    let hi=e.bin(Bin::LShr,word,one);
+    let word=e.bin(Bin::Or,word,hi);
+    let hi=e.bin(Bin::LShr,word,two);
+    let word=e.bin(Bin::Or,word,hi);
+    let mask=e.word(0x11111111);
+    e.bin(Bin::And,word,mask)
+}
+
+/// Eight pixel quads become eight packed bits. The staged compaction
+/// never mixes a flag from one nibble into another output bit.
+fn quad_mask_word<E:Scalar32Emitter>(e:&mut E,word:E::Word)->E::Word {
+    let mut word=quad_low_bits(e,word);
+    for (shift,mask) in [(3,0x03030303),(6,0x000f000f),(12,0x000000ff)] {
+        let shift=e.word(shift);
+        let mask=e.word(mask);
+        let high=e.bin(Bin::LShr,word,shift);
+        let combined=e.bin(Bin::Or,word,high);
+        word=e.bin(Bin::And,combined,mask);
+    }
+    word
+}
+
+/// Whole-quad mode for a raw scalar mask, not a host wave ballot.
+/// Multiplying each isolated nibble flag by 15 cannot carry between quads.
+fn whole_quad_word<E:Scalar32Emitter>(e:&mut E,word:E::Word)->E::Word {
+    let bits=quad_low_bits(e,word);
+    let all=e.word(15);
+    e.bin(Bin::Mul,bits,all)
+}
+
+fn quad_mask_pair<E:Scalar32Emitter>(e:&mut E,lo:E::Word,hi:E::Word)->E::Word {
+    let lo=quad_mask_word(e,lo);
+    let hi=quad_mask_word(e,hi);
+    let eight=e.word(8);
+    let hi=e.bin(Bin::Shl,hi,eight);
+    e.bin(Bin::Or,lo,hi)
+}

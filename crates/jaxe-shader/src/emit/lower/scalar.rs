@@ -22,6 +22,16 @@ impl<'a> Lower<'a> {
             // results arrive as inputs.
             return Err("a register the emitter does not model");
         }
+        if matches!(opcode,Operation::SQuadmaskB32|Operation::SQuadmaskB64|Operation::SWqmB32|Operation::SWqmB64)
+            && self.mask_data==MaskData::Host
+            && src.first().is_some_and(|op|match op {
+                Operand::Scalar {code,..}=>inst.read(Reg::S(*code)).is_some_and(|value|
+                    self.x.st.masks.contains_key(&value)||self.x.st.highs.contains_key(&value)),
+                _=>false,
+            })
+        {
+            return Err("a guest quad mask in host lane layout");
+        }
         if opcode == Operation::SGetpcB64 {
             // The address of the next instruction is no number the host has: tables in
             // the code are read by their tracked address. As a number the counter is
@@ -116,6 +126,23 @@ impl<'a> Lower<'a> {
                 l.s.m.cmp(c, pred::NE, o, z)
             };
             return match opcode {
+                Operation::SQuadmaskB64 | Operation::SWqmB64 => {
+                    let (a,b)=(half(self,0,0)?,half(self,0,1)?);
+                    let (a,b)={
+                        let mut e=Scalar32Dxil {module:&mut self.s.m,block:c};
+                        if opcode==Operation::SQuadmaskB64 {
+                            let a=quad_mask_pair(&mut e,a,b);
+                            (a,e.word(0))
+                        }else{
+                            (whole_quad_word(&mut e,a),whole_quad_word(&mut e,b))
+                        }
+                    };
+                    self.set(lo,Val::I32(a));
+                    self.set(hi,Val::I32(b));
+                    let flag=nonzero(self,a,b);
+                    self.set(scc,Val::Bit(flag));
+                    Ok(())
+                }
                 Operation::SBcnt0I32B64 | Operation::SBcnt1I32B64 => {
                     let (a, b) = (half(self, 0, 0)?, half(self, 0, 1)?);
                     let na=BitIntrinsic::Count.emit(self,a);
@@ -352,6 +379,13 @@ impl<'a> Lower<'a> {
                 let w = self.s.m.bin(c, Bin::LShr, b, k16);
                 let w = self.s.m.bin(c, Bin::And, w, k127);
                 (self.bfe(a, b, w, opcode == Operation::SBfeI32), None)
+            }
+            Operation::SQuadmaskB32 | Operation::SWqmB32 => {
+                let a=src32(self,0)?;
+                let mut e=Scalar32Dxil {module:&mut self.s.m,block:c};
+                let r=if opcode==Operation::SQuadmaskB32 {quad_mask_word(&mut e,a)}
+                    else {whole_quad_word(&mut e,a)};
+                (r,None)
             }
             Operation::SAbsI32 | Operation::SAbsdiffI32 => {
                 let mut a = src32(self, 0)?;
@@ -1220,6 +1254,44 @@ mod nte2_scalar_production_tests {
             let mut want=0;
             for i in 0..16 {if x&(1<<i)!=0 {want|=3u32<<(i*2);}}
             assert_eq!(replicate_half_bits(&mut Cpu,x),want);
+        }
+    }
+
+    #[test]
+    fn quad_mask_and_whole_quad_cover_all_flags_and_nibble_patterns() {
+        fn reference(x:u32)->(u32,u32) {
+            let mut compressed=0;let mut expanded=0;
+            for i in 0..8 {
+                if (x>>(4*i))&15!=0 {
+                    compressed|=1<<i;
+                    expanded|=15<<(4*i);
+                }
+            }
+            (compressed,expanded)
+        }
+        // Every arrangement of active/inactive quads, and every possible
+        // nonzero nibble pattern, across both halves of a wave64.
+        for mask in 0..=65535u32 {
+            for nibble in 1..=15u32 {
+                let mut lo=0;let mut hi=0;
+                for i in 0..8 {
+                    if mask&(1<<i)!=0 {lo|=nibble<<(4*i);}
+                    if mask&(1<<(i+8))!=0 {hi|=nibble<<(4*i);}
+                }
+                let (l,w)=reference(lo);
+                let (h,z)=reference(hi);
+                assert_eq!(quad_mask_word(&mut Cpu,lo),l);
+                assert_eq!(whole_quad_word(&mut Cpu,lo),w);
+                assert_eq!(whole_quad_word(&mut Cpu,hi),z);
+                assert_eq!(quad_mask_pair(&mut Cpu,lo,hi),l|(h<<8));
+            }
+        }
+        let mut seed=0x6a09e667u32;
+        for _ in 0..65536 {
+            seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let (compressed,expanded)=reference(seed);
+            assert_eq!(quad_mask_word(&mut Cpu,seed),compressed);
+            assert_eq!(whole_quad_word(&mut Cpu,seed),expanded);
         }
     }
 
