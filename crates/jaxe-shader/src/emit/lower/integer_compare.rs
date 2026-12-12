@@ -136,7 +136,7 @@ impl<'a> Lower<'a> {
             Operation::VMin3I32 | Operation::VMax3I32 | Operation::VMin3U32 | Operation::VMax3U32 | Operation::VMed3I32
             | Operation::VMed3U32 => {
                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let signed = name.ends_with("i32");
+                let signed = matches!(opcode, Operation::VMin3I32 | Operation::VMax3I32 | Operation::VMed3I32);
                 let (lt, gt) = if signed {
                     (pred::SLT, pred::SGT)
                 } else {
@@ -146,12 +146,12 @@ impl<'a> Lower<'a> {
                     let t = l.s.m.cmp(c, p, x, y);
                     l.s.m.select(c, t, x, y)
                 };
-                match &name[2..6] {
-                    "min3" => {
+                match opcode {
+                    Operation::VMin3I32 | Operation::VMin3U32 => {
                         let t = pick(self, lt, a, b);
                         pick(self, lt, t, d)
                     }
-                    "max3" => {
+                    Operation::VMax3I32 | Operation::VMax3U32 => {
                         let t = pick(self, gt, a, b);
                         pick(self, gt, t, d)
                     }
@@ -338,14 +338,14 @@ impl<'a> Lower<'a> {
         })
     }
 
-    fn compare(&mut self, inst: &Inst, rest: &str) -> Result<(), Why> {
-        let (op, ty) = rest.rsplit_once('_').ok_or("a compare")?;
+    fn compare(&mut self, inst: &Inst, comparison: Comparison) -> Result<(), Why> {
+        let Comparison { relation: op, ty, .. } = comparison;
         let c = self.cur;
         let r = match ty {
-            "f32" | "f16" if op == "class" => {
+            CompareType::F32 | CompareType::F16 if op == Relation::Class => {
                 // Bit k of src1 tests class k: signalling NaN, quiet NaN,
                 // -inf, -normal, -denormal, -0, +0, +denormal, +normal, +inf.
-                let f16 = ty == "f16";
+                let f16 = ty == CompareType::F16;
                 let x = if f16 {
                     let Fields::Valu(v) = &inst.fields else {
                         unreachable!()
@@ -410,20 +410,20 @@ impl<'a> Lower<'a> {
                 let bit = self.s.m.bin(c, Bin::And, bit, one);
                 self.s.m.cmp(c, pred::NE, bit, zero)
             }
-            "f32" | "f16" => {
+            CompareType::F32 | CompareType::F16 => {
                 // Always false or true, NaNs included: constants, as for the
                 // integer compares. As `fcmp false`/`fcmp true`, which DXC
                 // never emits, WARP removes its device at the first dispatch.
-                if op == "f" || op == "tru" {
-                    self.lane(inst, Some(op == "tru"));
+                if op == Relation::F || op == Relation::Tru {
+                    self.lane(inst, Some(op == Relation::Tru));
                     return Ok(());
                 }
-                let (a, b) = if ty == "f16" {
+                let (a, b) = if ty == CompareType::F16 {
                     (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?)
                 } else {
                     (self.fsrc(inst, 0)?, self.fsrc(inst, 1)?)
                 };
-                if op == "lg" {
+                if op == Relation::Lg {
                     // Ordered and not equal, false for a NaN, as `olt | ogt`.
                     // `fcmp one` means the same, but the AMD D3D12 driver
                     // runs it as unordered (true for a NaN) where NVIDIA
@@ -433,46 +433,46 @@ impl<'a> Lower<'a> {
                     self.s.m.bin(c, Bin::Or, lt, gt)
                 } else {
                     let p = match op {
-                        "lt" => pred::OLT,
-                        "eq" => pred::OEQ,
-                        "le" => pred::OLE,
-                        "gt" => pred::OGT,
-                        "ge" => pred::OGE,
-                        "o" => pred::ORD,
-                        "u" => pred::UNO,
-                        "nge" => pred::ULT,
-                        "nlg" => pred::UEQ,
-                        "ngt" => pred::ULE,
-                        "nle" => pred::UGT,
-                        "neq" => pred::UNE,
-                        "nlt" => pred::UGE,
+                        Relation::Lt => pred::OLT,
+                        Relation::Eq => pred::OEQ,
+                        Relation::Le => pred::OLE,
+                        Relation::Gt => pred::OGT,
+                        Relation::Ge => pred::OGE,
+                        Relation::O => pred::ORD,
+                        Relation::U => pred::UNO,
+                        Relation::Nge => pred::ULT,
+                        Relation::Nlg => pred::UEQ,
+                        Relation::Ngt => pred::ULE,
+                        Relation::Nle => pred::UGT,
+                        Relation::Neq => pred::UNE,
+                        Relation::Nlt => pred::UGE,
                         _ => return Err(inst.name()),
                     };
                     self.s.m.cmp(c, p, a, b)
                 }
             }
-            "u64" | "i64" => {
+            CompareType::U64 | CompareType::I64 => {
                 let (a, b) = (self.src64(inst, 0)?, self.src64(inst, 1)?);
-                let signed = ty == "i64";
+                let signed = ty == CompareType::I64;
                 let p = match op {
-                    "eq" => pred::EQ,
-                    "ne" | "lg" => pred::NE,
-                    "lt" if signed => pred::SLT,
-                    "le" if signed => pred::SLE,
-                    "gt" if signed => pred::SGT,
-                    "ge" if signed => pred::SGE,
-                    "lt" => pred::IULT,
-                    "le" => pred::IULE,
-                    "gt" => pred::IUGT,
-                    "ge" => pred::IUGE,
+                    Relation::Eq => pred::EQ,
+                    Relation::Ne | Relation::Lg => pred::NE,
+                    Relation::Lt if signed => pred::SLT,
+                    Relation::Le if signed => pred::SLE,
+                    Relation::Gt if signed => pred::SGT,
+                    Relation::Ge if signed => pred::SGE,
+                    Relation::Lt => pred::IULT,
+                    Relation::Le => pred::IULE,
+                    Relation::Gt => pred::IUGT,
+                    Relation::Ge => pred::IUGE,
                     _ => return Err("a 64-bit compare"),
                 };
                 self.s.m.cmp(c, p, a, b)
             }
-            "u32" | "i32" | "u16" | "i16" => {
-                let (a, b) = if ty.ends_with("16") {
+            CompareType::U32 | CompareType::I32 | CompareType::U16 | CompareType::I16 => {
+                let (a, b) = if matches!(ty, CompareType::I16 | CompareType::U16) {
                     let (mut a, mut b) = (self.half_src(inst, 0)?, self.half_src(inst, 1)?);
-                    if ty == "i16" {
+                    if ty == CompareType::I16 {
                         let k16 = self.s.m.i32(16);
                         for x in [&mut a, &mut b] {
                             let t = self.s.m.bin(c, Bin::Shl, *x, k16);
@@ -483,20 +483,20 @@ impl<'a> Lower<'a> {
                 } else {
                     (self.src(inst, 0)?, self.src(inst, 1)?)
                 };
-                let signed = ty == "i32" || ty == "i16";
+                let signed = ty == CompareType::I32 || ty == CompareType::I16;
                 let p = match op {
-                    "eq" => pred::EQ,
-                    "ne" | "lg" => pred::NE,
-                    "lt" if signed => pred::SLT,
-                    "le" if signed => pred::SLE,
-                    "gt" if signed => pred::SGT,
-                    "ge" if signed => pred::SGE,
-                    "lt" => pred::IULT,
-                    "le" => pred::IULE,
-                    "gt" => pred::IUGT,
-                    "ge" => pred::IUGE,
-                    "f" | "t" => {
-                        self.lane(inst, Some(op == "t"));
+                    Relation::Eq => pred::EQ,
+                    Relation::Ne | Relation::Lg => pred::NE,
+                    Relation::Lt if signed => pred::SLT,
+                    Relation::Le if signed => pred::SLE,
+                    Relation::Gt if signed => pred::SGT,
+                    Relation::Ge if signed => pred::SGE,
+                    Relation::Lt => pred::IULT,
+                    Relation::Le => pred::IULE,
+                    Relation::Gt => pred::IUGT,
+                    Relation::Ge => pred::IUGE,
+                    Relation::F | Relation::T => {
+                        self.lane(inst, Some(op == Relation::T));
                         return Ok(());
                     }
                     _ => return Err("an integer compare"),
@@ -518,7 +518,7 @@ impl<'a> Lower<'a> {
         let Fields::Valu(v) = &inst.fields else {
             return;
         };
-        let code = if inst.name().starts_with("v_cmpx") {
+        let code = if inst.machine.operation().writes_exec_compare() {
             Some(EXEC)
         } else {
             match v.dst {

@@ -28,7 +28,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::ShaderError;
-use crate::gfx10::{Fields, NULL, Operand};
+use crate::gfx10::{CompareSource, CompareType, ExecWrite, Fields, MaskLogic, NULL, Operand, Operation, Relation};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, VCC, Value};
 
 /// A per-lane boolean: a node of [`Bools`]. Equal functions are equal nodes.
@@ -1370,8 +1370,9 @@ impl<'a> Lanes<'a> {
         let Fields::Sop { dst, src, .. } = &inst.fields else {
             return None;
         };
-        let width = if self.p.wave64 { "_b64" } else { "_b32" };
-        let op = inst.name().strip_prefix("s_")?.strip_suffix(width)?;
+        let operation = inst.machine.operation().mask_operation()?;
+        if operation.wave64 != self.p.wave64 { return None; }
+        let op = operation.logic;
         let dst = match dst {
             Some(Operand::Scalar { code, .. }) if *code != NULL => {
                 self.key(|r| inst.write(r), *code)
@@ -1379,10 +1380,10 @@ impl<'a> Lanes<'a> {
             _ => None,
         };
         let exec_out = self.key(|r| inst.write(r), EXEC);
-        let (save, f) = match (op.strip_suffix("_saveexec"), op.strip_suffix("_wrexec")) {
-            (Some(f), _) => (Some(true), f),
-            (_, Some(f)) => (Some(false), f),
-            _ => (None, op),
+        let (save, f) = match operation.exec {
+            ExecWrite::Save => (Some(true), op),
+            ExecWrite::Write => (Some(false), op),
+            ExecWrite::None => (None, op),
         };
         let mut derived = exec_out.is_some() || save.is_some();
         let mut arg = |n: usize, l: &mut Self| {
@@ -1403,13 +1404,13 @@ impl<'a> Lanes<'a> {
             });
         }
         let (result, scc) = match op {
-            "mov" => (arg(0, self)?, None),
-            "not" => {
+            MaskLogic::Mov => (arg(0, self)?, None),
+            MaskLogic::Not => {
                 let a = arg(0, self)?;
                 let r = self.b.not(a);
                 (r, Some(r))
             }
-            "wqm" => {
+            MaskLogic::Wqm => {
                 let a = arg(0, self)?;
                 let lo = dst.or(exec_out)?.0;
                 let born = self.born(lo);
@@ -1417,7 +1418,7 @@ impl<'a> Lanes<'a> {
                 let r = self.b.or(a, q);
                 (r, Some(r))
             }
-            "cselect" => {
+            MaskLogic::Cselect => {
                 let (a, c) = (arg(0, self)?, arg(1, self)?);
                 let scc = inst.read(Reg::Scc)?;
                 if self.clear_after_loop(scc) {
@@ -1462,42 +1463,42 @@ impl<'a> Lanes<'a> {
         };
         back && i + 2 == block.insts.len()
             && exec.is_some()
-            && last.name() == "s_cbranch_execnz"
+            && last.machine.operation() == Operation::SCbranchExecnz
             && last.read(Reg::S(EXEC)) == exec
             && (!self.p.wave64 || last.read(Reg::S(EXEC + 1)) == writer.write(Reg::S(EXEC + 1)))
     }
 
-    fn combine(&mut self, f: &str, a: Bool, c: Bool) -> Option<Bool> {
+    fn combine(&mut self, f: MaskLogic, a: Bool, c: Bool) -> Option<Bool> {
         let b = &mut self.b;
         Some(match f {
-            "and" => b.and(a, c),
-            "or" => b.or(a, c),
-            "xor" => b.xor(a, c),
-            "andn2" => {
+            MaskLogic::And => b.and(a, c),
+            MaskLogic::Or => b.or(a, c),
+            MaskLogic::Xor => b.xor(a, c),
+            MaskLogic::Andn2 => {
                 let nc = b.not(c);
                 b.and(a, nc)
             }
-            "orn2" => {
+            MaskLogic::Orn2 => {
                 let nc = b.not(c);
                 b.or(a, nc)
             }
-            "andn1" => {
+            MaskLogic::Andn1 => {
                 let na = b.not(a);
                 b.and(na, c)
             }
-            "orn1" => {
+            MaskLogic::Orn1 => {
                 let na = b.not(a);
                 b.or(na, c)
             }
-            "nand" => {
+            MaskLogic::Nand => {
                 let r = b.and(a, c);
                 b.not(r)
             }
-            "nor" => {
+            MaskLogic::Nor => {
                 let r = b.or(a, c);
                 b.not(r)
             }
-            "xnor" => {
+            MaskLogic::Xnor => {
                 let r = b.xor(a, c);
                 b.not(r)
             }
@@ -1507,7 +1508,7 @@ impl<'a> Lanes<'a> {
 
     /// Records the masks `inst` defines; `exec` is EXEC there, if known.
     fn step(&mut self, inst: &Inst, exec: Option<Bool>) {
-        let name = inst.name();
+        let opcode = inst.machine.operation();
         match &inst.fields {
             Fields::Sop { src, .. } => {
                 let mut takes_mask = false;
@@ -1549,25 +1550,25 @@ impl<'a> Lanes<'a> {
                     }
                 }
                 // `s_cmp_eq/lg` of a mask: "no lane differs" per lane.
-                let width = if self.p.wave64 { "64" } else { "32" };
+                let width = if self.p.wave64 { CompareType::U64 } else { CompareType::U32 };
                 if takes_mask
                     && let (Some(rest), Some(scc)) =
-                        (name.strip_prefix("s_cmp_"), inst.write(Reg::Scc))
-                    && rest
-                        .strip_suffix(width)
-                        .is_some_and(|r| r == "eq_u" || r == "lg_u")
+                        (opcode.comparison(), inst.write(Reg::Scc))
+                    && rest.source == CompareSource::Scalar
+                    && rest.ty == width
+                    && matches!(rest.relation, Relation::Eq | Relation::Lg)
                     && let [a, c] = &src[..]
                     && let (Some((a, _)), Some((c, _))) =
                         (self.operand(inst, a), self.operand(inst, c))
                 {
                     let ne = self.b.xor(a, c);
-                    let m = if rest.starts_with("eq") {
+                    let m = if rest.relation == Relation::Eq {
                         self.b.not(ne)
                     } else {
                         ne
                     };
                     self.scc_lane.insert(scc, m);
-                    if rest.starts_with("eq") {
+                    if rest.relation == Relation::Eq {
                         self.scc_every.insert(scc);
                     }
                 }
@@ -1575,7 +1576,7 @@ impl<'a> Lanes<'a> {
                 // condition, or EXEC itself): its SCC, "some lane is set", is each lane's own
                 // bit. A branch on it then reads no ballot.
                 if takes_mask
-                    && name.starts_with("s_bcnt1_i32_b")
+                    && matches!(opcode, Operation::SBcnt1I32B32 | Operation::SBcnt1I32B64)
                     && let Some(scc) = inst.write(Reg::Scc)
                     && let [a] = &src[..]
                     && let Some((m, true)) = self.operand(inst, a)
@@ -1602,28 +1603,28 @@ impl<'a> Lanes<'a> {
                 // results is resolved here, as for EXEC. A carry-in is only
                 // recorded for `finish`: resolving its join would turn a
                 // refusal into a per-lane phi, wrong after a divergent branch.
-                if (name == "v_cndmask_b32" || name.contains("_co_ci_"))
+                if (opcode == Operation::VCndmaskB32 || matches!(opcode, Operation::VAddCoCiU32 | Operation::VSubCoCiU32 | Operation::VSubrevCoCiU32))
                     && let Some(&Operand::Scalar { code, .. }) = v.src.get(2)
                     && code != NULL
                     && let Some(k) = self.key(|r| inst.read(r), code)
                 {
-                    if name == "v_cndmask_b32" {
+                    if opcode == Operation::VCndmaskB32 {
                         self.mask(k);
                     } else {
                         self.seen.push(k);
                     }
                 }
-                if matches!(name, "v_div_fmas_f32" | "v_div_fmas_f64")
+                if matches!(opcode, Operation::VDivFmasF32 | Operation::VDivFmasF64)
                     && let Some(k) = self.key(|r| inst.read(r), VCC)
                 {
                     self.mask(k);
                 }
-                if name.starts_with("v_cmpx") {
+                if opcode.writes_exec_compare() {
                     if let Some(k) = self.key(|r| inst.write(r), EXEC) {
                         lane(self, k);
                     }
                 } else {
-                    let compare = v.dst.filter(|_| name.starts_with("v_cmp"));
+                    let compare = v.dst.filter(|_| opcode.is_vector_compare());
                     for op in compare.iter().chain(&v.carry) {
                         if let Operand::Scalar { code, .. } = *op
                             && let Some(k) = self.key(|r| inst.write(r), code)
@@ -1645,15 +1646,15 @@ impl<'a> Lanes<'a> {
     /// "every lane's is" ([`Self::scc_every`]), and `scc0` branches on the opposite. None
     /// for a branch on a scalar condition.
     fn wave_kind(&self, inst: &Inst) -> Option<bool> {
-        match inst.name() {
-            "s_cbranch_execnz" | "s_cbranch_vccnz" => Some(true),
-            "s_cbranch_execz" | "s_cbranch_vccz" => Some(false),
-            n @ ("s_cbranch_scc0" | "s_cbranch_scc1") => {
+        match inst.machine.operation() {
+            Operation::SCbranchExecnz | Operation::SCbranchVccnz => Some(true),
+            Operation::SCbranchExecz | Operation::SCbranchVccz => Some(false),
+            n @ (Operation::SCbranchScc0 | Operation::SCbranchScc1) => {
                 let scc = inst.read(Reg::Scc)?;
                 self.scc_lane.get(&scc)?;
                 // set: SCC is 1 when some lane's bit is set (every lane's, for a compare)
                 let every = self.scc_every.contains(&scc);
-                Some((n == "s_cbranch_scc1") != every)
+                Some((n == Operation::SCbranchScc1) != every)
             }
             _ => None,
         }
@@ -1661,16 +1662,16 @@ impl<'a> Lanes<'a> {
 
     fn branch(&mut self, inst: &Inst) -> Bool {
         let exec = self.exec(inst);
-        match inst.name() {
-            "s_cbranch_execz" => self.b.not(exec),
-            "s_cbranch_execnz" => exec,
-            n @ ("s_cbranch_vccz" | "s_cbranch_vccnz") => {
+        match inst.machine.operation() {
+            Operation::SCbranchExecz => self.b.not(exec),
+            Operation::SCbranchExecnz => exec,
+            n @ (Operation::SCbranchVccz | Operation::SCbranchVccnz) => {
                 let vcc = match self.key(|r| inst.read(r), VCC) {
                     Some(k) => self.mask(k).0,
                     None => Bool::FALSE,
                 };
                 let any = self.b.and(vcc, exec);
-                if n.ends_with("nz") {
+                if n == Operation::SCbranchVccnz {
                     any
                 } else {
                     self.b.not(any)
@@ -1687,7 +1688,7 @@ impl<'a> Lanes<'a> {
                         self.b.atom(Atom::Uniform(scc), born)
                     }
                 };
-                if n == "s_cbranch_scc1" {
+                if n == Operation::SCbranchScc1 {
                     set
                 } else {
                     self.b.not(set)

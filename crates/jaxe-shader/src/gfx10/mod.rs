@@ -18,6 +18,8 @@ mod fields;
 mod opcodes;
 mod operation;
 pub(crate) use operation::Operation;
+mod semantics;
+pub(crate) use semantics::{Comparison, CompareSource, CompareType, ExecWrite, MaskLogic, Relation};
 mod sp3;
 
 pub use fields::{Cache, Dpp, Fields, NULL, Operand, Sdwa, Valu};

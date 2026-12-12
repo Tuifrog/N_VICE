@@ -3,14 +3,13 @@ impl<'a> Lower<'a> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
-        let name = inst.name();
         if self.x.res.waterfall.compares.contains(&(b, i)) {
             // The first lane's dwords of a waterfall loop are each lane's
             // own (see `resource::Waterfall`).
             self.lane(inst, Some(true));
             return Ok(());
         }
-        if let Some(rest) = name.strip_prefix("v_cmp_").or(name.strip_prefix("v_cmpx_")) {
+        if let Some(comparison) = inst.machine.operation().comparison().filter(|cmp| matches!(cmp.source, CompareSource::Vector | CompareSource::VectorExec)) {
             // A compare a select among values made of scalars reads ([`super::made`]): from
             // what the scalars make of its operands, so that every thread has its answer
             // (the same answer as from the registers in every lane that runs it).
@@ -23,7 +22,7 @@ impl<'a> Lower<'a> {
             let r = if v.dpp.is_some() {
                 Err("a compare with DPP")
             } else {
-                self.compare(inst, rest)
+                self.compare(inst, comparison)
             };
             self.free_on = false;
             if free
@@ -726,8 +725,14 @@ impl<'a> Lower<'a> {
             Operation::VCvtF32I32 | Operation::VCvtF32U32 | Operation::VCvtF32Ubyte0 | Operation::VCvtF32Ubyte1
             | Operation::VCvtF32Ubyte2 | Operation::VCvtF32Ubyte3 => {
                 let mut a = s(self, 0)?;
-                if let Some(n) = name.strip_prefix("v_cvt_f32_ubyte") {
-                    let sh = self.s.m.i32(8 * u32::from(n.as_bytes()[0] - b'0'));
+                if let Some(n) = match opcode {
+                    Operation::VCvtF32Ubyte0 => Some(0u32),
+                    Operation::VCvtF32Ubyte1 => Some(1),
+                    Operation::VCvtF32Ubyte2 => Some(2),
+                    Operation::VCvtF32Ubyte3 => Some(3),
+                    _ => None,
+                } {
+                    let sh = self.s.m.i32(8 * n);
                     let ff = self.s.m.i32(0xff);
                     a = self.s.m.bin(c, Bin::LShr, a, sh);
                     a = self.s.m.bin(c, Bin::And, a, ff);
@@ -911,10 +916,10 @@ impl<'a> Lower<'a> {
             | Operation::VSubCoCiU32 | Operation::VSubrevCoCiU32 => {
                 // The carry (borrow) out is a lane mask: this lane's bit.
                 let (mut a, mut bb) = (s(self, 0)?, s(self, 1)?);
-                if name.contains("subrev") {
+                if matches!(opcode, Operation::VSubrevCoCiU32 | Operation::VSubrevCoU32 | Operation::VSubrevF16 | Operation::VSubrevF32 | Operation::VSubrevNcU32) {
                     std::mem::swap(&mut a, &mut bb);
                 }
-                let cin = if name.ends_with("_ci_u32") {
+                let cin = if matches!(opcode, Operation::VAddCoCiU32 | Operation::VSubCoCiU32 | Operation::VSubrevCoCiU32) {
                     let m = match v.src.get(2) {
                         Some(&Operand::Scalar { code, .. }) => inst.read(Reg::S(code)),
                         _ => None,
@@ -926,7 +931,7 @@ impl<'a> Lower<'a> {
                 } else {
                     None
                 };
-                let (r, carry) = self.add_sub_carry(c, name.starts_with("v_add"), a, bb, cin);
+                let (r, carry) = self.add_sub_carry(c, matches!(opcode, Operation::VAdd3U32 | Operation::VAddCoCiU32 | Operation::VAddCoU32 | Operation::VAddF16 | Operation::VAddF32 | Operation::VAddF64 | Operation::VAddLshlU32 | Operation::VAddNcI16 | Operation::VAddNcI32 | Operation::VAddNcU16 | Operation::VAddNcU32), a, bb, cin);
                 int(self, r)?;
                 if let Some(Operand::Scalar { code, .. }) = v.carry
                     && let Some(w) = inst.write(Reg::S(code))

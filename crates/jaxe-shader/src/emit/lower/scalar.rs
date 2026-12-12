@@ -15,7 +15,7 @@ impl<'a> Lower<'a> {
             return Err(LANE_MASK);
         }
         if matches!(opcode, Operation::SSetregImm32B32 | Operation::SSetregB32 | Operation::SSwappcB64 | Operation::SVersion
-        ) || name.starts_with("s_waitcnt")
+        ) || matches!(opcode, Operation::SWaitcnt | Operation::SWaitcntDepctr | Operation::SWaitcntExpcnt | Operation::SWaitcntLgkmcnt | Operation::SWaitcntVmcnt | Operation::SWaitcntVscnt)
         {
             // shortcut: of the float MODE register only the round mode of 16-bit results
             // is followed ([`round16`]); s_swappc_b64 is the vertex fetch call, whose
@@ -61,12 +61,12 @@ impl<'a> Lower<'a> {
                 _ => Ok(l.s.m.i32(0)),
             }
         };
-        if let Some(op) = name.strip_prefix("s_bitcmp") {
+        if let Some((wide, set)) = opcode.bit_test() {
             // SCC is whether bit src1 (mod 32, or mod 64 for the 64-bit form)
             // of src0 is clear (bitcmp0) or set (bitcmp1).
             let (bit, k31) = (src32(self, 1)?, self.s.m.i32(31));
             let idx = self.s.m.bin(c, Bin::And, bit, k31);
-            let word = if op.ends_with("_b64") {
+            let word = if wide {
                 let (a, b) = (half(self, 0, 0)?, half(self, 0, 1)?);
                 let k32 = self.s.m.i32(32);
                 let upper = self.s.m.bin(c, Bin::And, bit, k32);
@@ -79,12 +79,12 @@ impl<'a> Lower<'a> {
             let shifted = self.s.m.bin(c, Bin::LShr, word, idx);
             let one = self.s.m.i32(1);
             let tested = self.s.m.bin(c, Bin::And, shifted, one);
-            let want = self.s.m.i32(u32::from(op.starts_with('1')));
+            let want = self.s.m.i32(u32::from(set));
             let r = self.s.m.cmp(c, pred::EQ, tested, want);
             self.set(scc, Val::Bit(r));
             return Ok(());
         }
-        if let Some(op) = name.strip_prefix("s_cmp_").filter(|o| o.ends_with("_u64")) {
+        if let Some(Comparison { source: CompareSource::Scalar, ty: CompareType::U64, relation }) = opcode.comparison() {
             // eq and lg only: both dwords.
             let mut r = None;
             for h in 0..2 {
@@ -96,46 +96,46 @@ impl<'a> Lower<'a> {
                 });
             }
             let mut r = r.expect("two dwords");
-            if op.starts_with("lg") {
+            if relation == Relation::Lg {
                 let t = self.s.m.bool(true);
                 r = self.s.m.bin(c, Bin::Xor, r, t);
             }
             self.set(scc, Val::Bit(r));
             return Ok(());
         }
-        if let Some(op) = name.strip_prefix("s_cmp_").or(name.strip_prefix("s_cmpk_")) {
-            let (a, b) = if name.starts_with("s_cmpk_") {
-                let b = if op.ends_with("_i32") {
+        if let Some(Comparison { source: source @ (CompareSource::Scalar | CompareSource::ScalarImmediate), ty, relation }) = opcode.comparison() {
+            let (a, b) = if source == CompareSource::ScalarImmediate {
+                let b = if ty == CompareType::I32 {
                     sext16(self)
                 } else {
                     self.s.m.i32(u32::from(imm.unwrap_or(0)))
                 };
                 (src32(self, 0)?, b)
             } else {
-                if op.ends_with("64") {
+                if matches!(ty, CompareType::I64 | CompareType::U64) {
                     return Err("a 64-bit scalar compare");
                 }
                 (src32(self, 0)?, src32(self, 1)?)
             };
-            let signed = op.ends_with("_i32");
-            let p = match &op[..2] {
-                "eq" => pred::EQ,
-                "lg" => pred::NE,
-                "gt" if signed => pred::SGT,
-                "ge" if signed => pred::SGE,
-                "lt" if signed => pred::SLT,
-                "le" if signed => pred::SLE,
-                "gt" => pred::IUGT,
-                "ge" => pred::IUGE,
-                "lt" => pred::IULT,
-                "le" => pred::IULE,
+            let signed = ty == CompareType::I32;
+            let p = match relation {
+                Relation::Eq => pred::EQ,
+                Relation::Lg => pred::NE,
+                Relation::Gt if signed => pred::SGT,
+                Relation::Ge if signed => pred::SGE,
+                Relation::Lt if signed => pred::SLT,
+                Relation::Le if signed => pred::SLE,
+                Relation::Gt => pred::IUGT,
+                Relation::Ge => pred::IUGE,
+                Relation::Lt => pred::IULT,
+                Relation::Le => pred::IULE,
                 _ => return Err("a scalar compare"),
             };
             let r = self.s.m.cmp(c, p, a, b);
             self.set(scc, Val::Bit(r));
             return Ok(());
         }
-        let wide = name.ends_with("_b64") || name.ends_with("_u64") || name.ends_with("_i64");
+        let wide = matches!(opcode, Operation::SAndB64 | Operation::SAndSaveexecB64 | Operation::SAndn1SaveexecB64 | Operation::SAndn1WrexecB64 | Operation::SAndn2B64 | Operation::SAndn2SaveexecB64 | Operation::SAndn2WrexecB64 | Operation::SBcnt0I32B64 | Operation::SBcnt1I32B64 | Operation::SBfmB64 | Operation::SBitcmp0B64 | Operation::SBitcmp1B64 | Operation::SBitset0B64 | Operation::SBitset1B64 | Operation::SBrevB64 | Operation::SCallB64 | Operation::SCmovB64 | Operation::SCselectB64 | Operation::SFf0I32B64 | Operation::SFf1I32B64 | Operation::SFlbitI32B64 | Operation::SGetpcB64 | Operation::SLshlB64 | Operation::SLshrB64 | Operation::SMovB64 | Operation::SMovreldB64 | Operation::SMovrelsB64 | Operation::SNandB64 | Operation::SNandSaveexecB64 | Operation::SNorB64 | Operation::SNorSaveexecB64 | Operation::SNotB64 | Operation::SOrB64 | Operation::SOrSaveexecB64 | Operation::SOrn1SaveexecB64 | Operation::SOrn2B64 | Operation::SOrn2SaveexecB64 | Operation::SQuadmaskB64 | Operation::SRfeB64 | Operation::SSetpcB64 | Operation::SSwappcB64 | Operation::SWqmB64 | Operation::SXnorB64 | Operation::SXnorSaveexecB64 | Operation::SXorB64 | Operation::SXorSaveexecB64) || matches!(opcode, Operation::SBfeU64 | Operation::SCmpEqU64 | Operation::SCmpLgU64) || matches!(opcode, Operation::SAshrI64 | Operation::SBfeI64 | Operation::SFlbitI32I64);
         if wide {
             let hi = dst_code.and_then(|c| inst.write(Reg::S(c + 1)));
             let nonzero = |l: &mut Self, a: V, b: V| {
@@ -195,12 +195,12 @@ impl<'a> Lower<'a> {
                             self.s.m.bin(c, Bin::Xor, a, ones)
                         } else {
                             let mut b = half(self, 1, h)?;
-                            if name.contains("n2") {
+                            if matches!(opcode, Operation::SAndn2B64 | Operation::SOrn2B64) {
                                 b = self.s.m.bin(c, Bin::Xor, b, ones);
                             }
-                            let op = match &name[2..5] {
-                                "and" | "nan" => Bin::And,
-                                "or_" | "orn" | "nor" => Bin::Or,
+                            let op = match opcode {
+                                Operation::SAndB64 | Operation::SAndn2B64 | Operation::SNandB64 => Bin::And,
+                                Operation::SOrB64 | Operation::SOrn2B64 | Operation::SNorB64 => Bin::Or,
                                 _ => Bin::Xor,
                             };
                             let x = self.s.m.bin(c, op, a, b);
@@ -309,7 +309,7 @@ impl<'a> Lower<'a> {
             }
             Operation::SMulHiU32 | Operation::SMulHiI32 => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                (self.mul_hi(a, b, name.ends_with("i32")), None)
+                (self.mul_hi(a, b, matches!(opcode, Operation::SAbsI32 | Operation::SAbsdiffI32 | Operation::SAddI32 | Operation::SAddkI32 | Operation::SAshrI32 | Operation::SBfeI32 | Operation::SCmovkI32 | Operation::SCmpEqI32 | Operation::SCmpGeI32 | Operation::SCmpGtI32 | Operation::SCmpLeI32 | Operation::SCmpLgI32 | Operation::SCmpLtI32 | Operation::SCmpkEqI32 | Operation::SCmpkGeI32 | Operation::SCmpkGtI32 | Operation::SCmpkLeI32 | Operation::SCmpkLgI32 | Operation::SCmpkLtI32 | Operation::SFlbitI32 | Operation::SMaxI32 | Operation::SMinI32 | Operation::SMovkI32 | Operation::SMulHiI32 | Operation::SMulI32 | Operation::SMulkI32 | Operation::SSubI32)), None)
             }
             Operation::SFlbitI32B32 | Operation::SFlbitI32 => {
                 // The first bit from the top (differing from the sign for
@@ -394,7 +394,7 @@ impl<'a> Lower<'a> {
                 {
                     return Ok(());
                 }
-                None if name.starts_with("s_add") || name.starts_with("s_sub") => {
+                None if matches!(opcode, Operation::SAddI32 | Operation::SAddU32 | Operation::SAddcU32 | Operation::SAddkI32) || matches!(opcode, Operation::SSubI32 | Operation::SSubU32 | Operation::SSubbU32 | Operation::SSubvectorLoopBegin | Operation::SSubvectorLoopEnd) => {
                     Val::Missing("the carry of a scalar operation")
                 }
                 None => {
