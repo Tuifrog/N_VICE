@@ -430,3 +430,90 @@ mod nte2_cube_recipe_tests {
         }}}
     }
 }
+
+
+/// FP16 uses the same arithmetic recipes as FP32, but its fract limit and
+/// narrowing policy remain precision-specific. Packed operations are
+/// admitted only when their source count is implemented by the decoder.
+fn half_float_recipe(op:Operation)->Option<(Float32Op,usize,bool)> {
+    use Float32Op::*;
+    Some(match op {
+        Operation::VAddF16|Operation::VPkAddF16=>(Add,2,false),
+        Operation::VSubF16=>(Sub,2,false),
+        Operation::VSubrevF16=>(SubRev,2,false),
+        Operation::VMulF16|Operation::VPkMulF16=>(Mul,2,false),
+        Operation::VMaxF16|Operation::VPkMaxF16=>(Max,2,false),
+        Operation::VMinF16|Operation::VPkMinF16=>(Min,2,false),
+        Operation::VFmaF16|Operation::VPkFmaF16=>(Fma,3,false),
+        Operation::VFmacF16=>(Fma,2,true),
+        Operation::VMax3F16=>(Max3,3,false),
+        Operation::VMin3F16=>(Min3,3,false),
+        Operation::VMed3F16=>(Med3,3,false),
+        Operation::VRcpF16=>(Reciprocal,1,false),
+        Operation::VSqrtF16=>(Unary(24),1,false),
+        Operation::VRsqF16=>(Unary(25),1,false),
+        Operation::VLogF16=>(Unary(23),1,false),
+        Operation::VExpF16=>(Unary(21),1,false),
+        Operation::VFractF16=>(Fract,1,false),
+        Operation::VTruncF16=>(Unary(29),1,false),
+        Operation::VFloorF16=>(Unary(27),1,false),
+        Operation::VCeilF16=>(Unary(28),1,false),
+        Operation::VRndneF16=>(Unary(26),1,false),
+        Operation::VSinF16=>(Trig(false),1,false),
+        Operation::VCosF16=>(Trig(true),1,false),
+        _=>return None,
+    })
+}
+
+impl<'a> Lower<'a> {
+    fn half_float_arithmetic(&mut self,inst:&Inst,recipe:Float32Op,a:V,b:Option<V>,c:Option<V>)->V {
+        if recipe==Float32Op::Fract {
+            // Largest representable half below one, with a distinct
+            // threshold to preserve NaN handling on the host.
+            self.fract(a,1.0-1.0/4096.0,1.0-1.0/2048.0)
+        } else {
+            recipe.emit(&mut Float32Dxil {lower:self,inst},a,b,c)
+        }
+    }
+}
+
+#[cfg(test)]
+mod nte2_half_float_tests {
+    use super::*;
+    #[test]
+    fn half_arithmetic_uses_the_same_recipes_as_single_precision() {
+        for (half,single) in [
+            (Operation::VAddF16,Operation::VAddF32),
+            (Operation::VSubF16,Operation::VSubF32),
+            (Operation::VSubrevF16,Operation::VSubrevF32),
+            (Operation::VMulF16,Operation::VMulF32),
+            (Operation::VMinF16,Operation::VMinF32),
+            (Operation::VMaxF16,Operation::VMaxF32),
+            (Operation::VFmaF16,Operation::VFmaF32),
+            (Operation::VFmacF16,Operation::VFmacF32),
+            (Operation::VMax3F16,Operation::VMax3F32),
+            (Operation::VMin3F16,Operation::VMin3F32),
+            (Operation::VMed3F16,Operation::VMed3F32),
+            (Operation::VRcpF16,Operation::VRcpF32),
+            (Operation::VSqrtF16,Operation::VSqrtF32),
+            (Operation::VRsqF16,Operation::VRsqF32),
+            (Operation::VLogF16,Operation::VLogF32),
+            (Operation::VExpF16,Operation::VExpF32),
+            (Operation::VFractF16,Operation::VFractF32),
+            (Operation::VTruncF16,Operation::VTruncF32),
+            (Operation::VFloorF16,Operation::VFloorF32),
+            (Operation::VCeilF16,Operation::VCeilF32),
+            (Operation::VRndneF16,Operation::VRndneF32),
+            (Operation::VSinF16,Operation::VSinF32),
+            (Operation::VCosF16,Operation::VCosF32),
+            (Operation::VPkAddF16,Operation::VAddF32),
+            (Operation::VPkMulF16,Operation::VMulF32),
+            (Operation::VPkMinF16,Operation::VMinF32),
+            (Operation::VPkMaxF16,Operation::VMaxF32),
+            (Operation::VPkFmaF16,Operation::VFmaF32),
+        ] {
+            assert_eq!(half_float_recipe(half),Float32Op::decode(single));
+        }
+        assert!(half_float_recipe(Operation::VPkFmacF16).is_none());
+    }
+}

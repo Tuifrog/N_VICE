@@ -271,3 +271,54 @@ mod nte2_wide_shift_tests {
         }
     }
 }
+
+
+/// Low-half arithmetic is shared between ordinary and packed VALU.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum HalfIntOp { Binary(Bin), Mad, Shift(Bin), MinMax(u8) }
+impl HalfIntOp {
+    fn decode(op:Operation)->Option<(Self,usize)> {
+        use HalfIntOp::*;
+        Some(match op {
+            Operation::VAddNcU16|Operation::VPkAddU16|Operation::VPkAddI16=>(Binary(Bin::Add),2),
+            Operation::VSubNcU16|Operation::VPkSubU16|Operation::VPkSubI16=>(Binary(Bin::Sub),2),
+            Operation::VMulLoU16|Operation::VPkMulLoU16=>(Binary(Bin::Mul),2),
+            Operation::VPkMadU16|Operation::VPkMadI16=>(Mad,3),
+            Operation::VLshlrevB16|Operation::VPkLshlrevB16=>(Shift(Bin::Shl),2),
+            Operation::VLshrrevB16|Operation::VPkLshrrevB16=>(Shift(Bin::LShr),2),
+            Operation::VAshrrevI16|Operation::VPkAshrrevI16=>(Shift(Bin::AShr),2),
+            Operation::VMaxU16|Operation::VPkMaxU16=>(MinMax(pred::IUGT),2),
+            Operation::VMinU16|Operation::VPkMinU16=>(MinMax(pred::IULT),2),
+            Operation::VMaxI16|Operation::VPkMaxI16=>(MinMax(pred::SGT),2),
+            Operation::VMinI16|Operation::VPkMinI16=>(MinMax(pred::SLT),2),
+            _=>return None,
+        })
+    }
+    /// The caller has already selected and zero-extended each source
+    /// half. Sign extension is only required for arithmetic shifts and
+    /// signed comparisons; it cannot affect low-half ADD/SUB/MAD.
+    fn emit<E:Scalar32Emitter>(self,e:&mut E,a:E::Word,b:E::Word,c:Option<E::Word>)->E::Word {
+        let sext=|e:&mut E,x| {
+            let k=e.word(16);let t=e.bin(Bin::Shl,x,k);
+            e.bin(Bin::AShr,t,k)
+        };
+        match self {
+            Self::Binary(op)=>e.bin(op,a,b),
+            Self::Mad=>{
+                let m=e.bin(Bin::Mul,a,b);
+                e.bin(Bin::Add,m,c.expect("packed mad operand"))
+            }
+            Self::Shift(op)=>{
+                let mask=e.word(15);
+                let n=e.bin(Bin::And,a,mask);
+                let b=if op==Bin::AShr {sext(e,b)}else{b};
+                e.bin(op,b,n)
+            }
+            Self::MinMax(p)=>{
+                let (a,b)=if matches!(p,pred::SLT|pred::SGT) {(sext(e,a),sext(e,b))}else{(a,b)};
+                let c=e.cmp(p,a,b);
+                e.select(c,a,b)
+            }
+        }
+    }
+}

@@ -306,72 +306,23 @@ impl<'a> Lower<'a> {
     /// products are exact there and round once to f16 (f32 has the 2 x 11 +
     /// 2 bits that make double rounding harmless); `None` if `name` is none.
     fn valu16(&mut self, inst: &Inst, opcode: Operation, guard: Option<V>) -> Option<Result<(), Why>> {
-        const FLOAT2: &[Operation] = &[
-            Operation::VAddF16,
-            Operation::VSubF16,
-            Operation::VSubrevF16,
-            Operation::VMulF16,
-            Operation::VMaxF16,
-            Operation::VMinF16,
-        ];
-        const FLOAT3: &[Operation] = &[
-            Operation::VFmaF16,
-            Operation::VFmacF16,
-            Operation::VMax3F16,
-            Operation::VMin3F16,
-            Operation::VMed3F16,
-        ];
-        const FLOAT1: &[Operation] = &[
-            Operation::VRcpF16,
-            Operation::VSqrtF16,
-            Operation::VRsqF16,
-            Operation::VLogF16,
-            Operation::VExpF16,
-            Operation::VFractF16,
-            Operation::VTruncF16,
-            Operation::VFloorF16,
-            Operation::VCeilF16,
-            Operation::VRndneF16,
-            Operation::VSinF16,
-            Operation::VCosF16,
-            Operation::VCvtF16U16,
-            Operation::VCvtF16I16,
-        ];
-        const INT: &[Operation] = &[
-            Operation::VAddNcU16,
-            Operation::VSubNcU16,
-            Operation::VMulLoU16,
-            Operation::VLshlrevB16,
-            Operation::VLshrrevB16,
-            Operation::VAshrrevI16,
-            Operation::VMaxU16,
-            Operation::VMaxI16,
-            Operation::VMinU16,
-            Operation::VMinI16,
-            Operation::VCvtU16F16,
-            Operation::VCvtI16F16,
-            Operation::VCvtNormI16F16,
-            Operation::VCvtNormU16F16,
-        ];
-        let all = [FLOAT1, FLOAT2, FLOAT3, INT];
-        if !all.iter().any(|l| l.contains(&opcode))
-            && !matches!(opcode, Operation::VCvtF16F32 | Operation::VCvtF32F16)
-        {
+        // Ordinary half operations only: packed dispatch owns its own
+        // source modifiers and destination layout.
+        if matches!(opcode,Operation::VPkAddF16|Operation::VPkMulF16|Operation::VPkMinF16|Operation::VPkMaxF16|Operation::VPkFmaF16
+            |Operation::VPkAddU16|Operation::VPkAddI16|Operation::VPkSubU16|Operation::VPkSubI16|Operation::VPkMulLoU16
+            |Operation::VPkMadU16|Operation::VPkMadI16|Operation::VPkLshlrevB16|Operation::VPkLshrrevB16|Operation::VPkAshrrevI16
+            |Operation::VPkMaxU16|Operation::VPkMinU16|Operation::VPkMaxI16|Operation::VPkMinI16) {
             return None;
         }
-        Some(self.valu16_op(inst, opcode, guard, FLOAT1, FLOAT2, FLOAT3))
+        if half_float_recipe(opcode).is_none() && HalfIntOp::decode(opcode).is_none()
+            && !matches!(opcode,Operation::VCvtF16F32|Operation::VCvtF32F16|Operation::VCvtF16U16|Operation::VCvtF16I16
+                |Operation::VCvtU16F16|Operation::VCvtI16F16|Operation::VCvtNormI16F16|Operation::VCvtNormU16F16) {
+            return None;
+        }
+        Some(self.valu16_op(inst,opcode,guard))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn valu16_op(
-        &mut self,
-        inst: &Inst,
-        opcode: Operation,
-        guard: Option<V>,
-        float1: &[Operation],
-        float2: &[Operation],
-        float3: &[Operation],
-    ) -> Result<(), Why> {
+    fn valu16_op(&mut self,inst:&Inst,opcode:Operation,guard:Option<V>)->Result<(),Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -402,98 +353,34 @@ impl<'a> Lower<'a> {
             let f = self.fsrc(inst, 0)?;
             return float_result(self, f);
         }
-        if float2.contains(&opcode) {
-            let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
-            let r = match opcode {
-                Operation::VAddF16 => self.s.m.bin(c, Bin::Add, a, b),
-                Operation::VSubF16 => self.s.m.bin(c, Bin::Sub, a, b),
-                Operation::VSubrevF16 => self.s.m.bin(c, Bin::Sub, b, a),
-                Operation::VMulF16 => self.s.m.bin(c, Bin::Mul, a, b),
-                Operation::VMaxF16 => self.max_min(true, a, b),
-                _ => self.max_min(false, a, b),
-            };
-            return float_result(self, r);
+        if let Some((recipe,n,accumulator))=half_float_recipe(opcode) {
+            let a=self.half_fsrc(inst,0)?;
+            let b=if n>=2 {Some(self.half_fsrc(inst,1)?)}else{None};
+            let third=if accumulator {
+                // Preserve the destination half selected by op_sel.
+                let Some(Operand::Vector {reg,..})=v.dst else {return Err("an accumulator");};
+                let x=self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?;
+                let x=if v.opsel>>3&1!=0 {
+                    let k16=self.s.m.i32(16);
+                    self.s.m.bin(c,Bin::LShr,x,k16)
+                }else{x};
+                let mask=self.s.m.i32(0xffff);
+                let x=self.s.m.bin(c,Bin::And,x,mask);
+                Some(self.s.op(c,"legacyF16ToF32",Attr::ReadNone,f32t,131,&[x]))
+            } else if n==3 {Some(self.half_fsrc(inst,2)?)}else{None};
+            let r=self.half_float_arithmetic(inst,recipe,a,b,third);
+            return float_result(self,r);
         }
-        if float3.contains(&opcode) {
-            let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
-            let acc = if matches!(opcode, Operation::VFmacF16) {
-                // The accumulator is the destination's half that is written.
-                let Some(Operand::Vector { reg, .. }) = v.dst else {
-                    return Err("an accumulator");
-                };
-                let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?;
-                let x = if v.opsel >> 3 & 1 != 0 {
-                    let k16 = self.s.m.i32(16);
-                    self.s.m.bin(c, Bin::LShr, x, k16)
-                } else {
-                    x
-                };
-                let m = self.s.m.i32(0xFFFF);
-                let x = self.s.m.bin(c, Bin::And, x, m);
-                self.s
-                    .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
-            } else {
-                self.half_fsrc(inst, 2)?
-            };
-            let r = match opcode {
-                // shortcut: fused f16 multiply-adds as FMad in f32 (the
-                // product is exact; the sum rounds twice).
-                Operation::VFmaF16 | Operation::VFmacF16 => self.fmad(a, b, acc),
-                Operation::VMax3F16 => {
-                    let t = self.max_min(true, a, b);
-                    self.max_min(true, t, acc)
-                }
-                Operation::VMin3F16 => {
-                    let t = self.max_min(false, a, b);
-                    self.max_min(false, t, acc)
-                }
-                _ => self.med3(a, b, acc),
-            };
-            return float_result(self, r);
-        }
-        if float1.contains(&opcode) {
-            let r = match opcode {
-                Operation::VCvtF16U16 | Operation::VCvtF16I16 => {
-                    let mut x = self.half_src(inst, 0)?;
-                    let op = if opcode == Operation::VCvtF16I16 {
-                        let k16 = self.s.m.i32(16);
-                        let t = self.s.m.bin(c, Bin::Shl, x, k16);
-                        x = self.s.m.bin(c, Bin::AShr, t, k16);
-                        Cast::SiToFp
-                    } else {
-                        Cast::UiToFp
-                    };
-                    self.s.m.cast(c, op, x, f32t)
-                }
-                Operation::VRcpF16 => {
-                    let a = self.half_fsrc(inst, 0)?;
-                    let one = self.s.m.f32(1.0f32.to_bits());
-                    self.s.m.bin(c, Bin::SDiv, one, a)
-                }
-                _ => {
-                    let a = self.half_fsrc(inst, 0)?;
-                    let op = match opcode {
-                        Operation::VSqrtF16 => 24,
-                        Operation::VRsqF16 => 25,
-                        Operation::VLogF16 => 23,
-                        Operation::VExpF16 => 21,
-                        Operation::VFractF16 => 22,
-                        Operation::VTruncF16 => 29,
-                        Operation::VFloorF16 => 27,
-                        Operation::VCeilF16 => 28,
-                        Operation::VRndneF16 => 26,
-                        Operation::VSinF16 => 13,
-                        _ => 12,
-                    };
-                    match op {
-                        12 | 13 => self.trig_turns(a, op == 12),
-                        // Any f16 in (-2^-11, 0) has fract >= 1 - 2^-12; clamp to 0x3bff (1 - 2^-11).
-                        22 => self.fract(a, 1.0 - 1.0 / 4096.0, 1.0 - 1.0 / 2048.0),
-                        _ => self.unary(op, a),
-                    }
-                }
-            };
-            return float_result(self, r);
+        if matches!(opcode,Operation::VCvtF16U16|Operation::VCvtF16I16) {
+            let mut x=self.half_src(inst,0)?;
+            let op=if opcode==Operation::VCvtF16I16 {
+                let k16=self.s.m.i32(16);
+                let t=self.s.m.bin(c,Bin::Shl,x,k16);
+                x=self.s.m.bin(c,Bin::AShr,t,k16);
+                Cast::SiToFp
+            }else{Cast::UiToFp};
+            let r=self.s.m.cast(c,op,x,f32t);
+            return float_result(self,r);
         }
         if matches!(opcode, Operation::VCvtU16F16 | Operation::VCvtI16F16) {
             if v.clamp || v.omod != 0 {
@@ -530,49 +417,9 @@ impl<'a> Lower<'a> {
         if v.clamp || v.omod != 0 || v.abs != 0 || v.neg != 0 {
             return Err("modifiers on a 16-bit integer operation");
         }
-        let r = {
-            let (mut a, mut b) = (self.half_src(inst, 0)?, self.half_src(inst, 1)?);
-            let k16 = self.s.m.i32(16);
-            let sext = |l: &mut Self, x: V| {
-                let t = l.s.m.bin(c, Bin::Shl, x, k16);
-                l.s.m.bin(c, Bin::AShr, t, k16)
-            };
-            if matches!(opcode, Operation::VAshrrevI16 | Operation::VMaxI16 | Operation::VMinI16) {
-                a = sext(self, a);
-                b = sext(self, b);
-            }
-            let k15 = self.s.m.i32(15);
-            match opcode {
-                Operation::VAddNcU16 => self.s.m.bin(c, Bin::Add, a, b),
-                Operation::VSubNcU16 => self.s.m.bin(c, Bin::Sub, a, b),
-                Operation::VMulLoU16 => self.s.m.bin(c, Bin::Mul, a, b),
-                Operation::VLshlrevB16 | Operation::VLshrrevB16 | Operation::VAshrrevI16 => {
-                    // src0 is the shift (4 bits), src1 the value.
-                    let sh = self.s.m.bin(c, Bin::And, a, k15);
-                    let x = if opcode == Operation::VAshrrevI16 {
-                        sext(self, b)
-                    } else {
-                        b
-                    };
-                    let op = match opcode {
-                        Operation::VLshlrevB16 => Bin::Shl,
-                        Operation::VLshrrevB16 => Bin::LShr,
-                        _ => Bin::AShr,
-                    };
-                    self.s.m.bin(c, op, x, sh)
-                }
-                _ => {
-                    let p = match opcode {
-                        Operation::VMaxU16 => pred::IUGT,
-                        Operation::VMinU16 => pred::IULT,
-                        Operation::VMaxI16 => pred::SGT,
-                        _ => pred::SLT,
-                    };
-                    let t = self.s.m.cmp(c, p, a, b);
-                    self.s.m.select(c, t, a, b)
-                }
-            }
-        };
+        let (recipe,_)=HalfIntOp::decode(opcode).ok_or("a 16-bit integer operation")?;
+        let (a,b)=(self.half_src(inst,0)?,self.half_src(inst,1)?);
+        let r=recipe.emit(&mut Scalar32Dxil {module:&mut self.s.m,block:c},a,b,None);
         self.write_half(inst, r, guard)
     }
 
@@ -680,22 +527,20 @@ impl<'a> Lower<'a> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
-        let float = matches!(opcode, Operation::VPkAddF16 | Operation::VPkFmaF16 | Operation::VPkFmacF16 | Operation::VPkMaxF16 | Operation::VPkMinF16 | Operation::VPkMulF16);
-        let n = match opcode {
-            Operation::VPkFmaF16 | Operation::VPkMadU16 | Operation::VPkMadI16 => 3,
-            Operation::VPkAddF16 | Operation::VPkMulF16 | Operation::VPkMinF16 | Operation::VPkMaxF16 | Operation::VPkAddU16 | Operation::VPkSubU16 | Operation::VPkAddI16
-            | Operation::VPkSubI16 | Operation::VPkMulLoU16 | Operation::VPkLshlrevB16 | Operation::VPkLshrrevB16 | Operation::VPkAshrrevI16
-            | Operation::VPkMaxU16 | Operation::VPkMinU16 | Operation::VPkMaxI16 | Operation::VPkMinI16 => 2,
-            _ => return Err("a packed 16-bit operation"),
-        };
+        let float_recipe=half_float_recipe(opcode);
+        let int_recipe=HalfIntOp::decode(opcode);
+        let float=float_recipe.is_some();
+        let n=if let Some((_,n,false))=float_recipe {n}
+            else if let Some((_,n))=int_recipe {n}
+            else {return Err("a packed 16-bit operation");};
         if v.omod != 0 || !float && (v.clamp || v.neg != 0 || v.neg_hi != 0) {
             return Err("modifiers on a packed integer operation");
         }
         let c = self.cur;
         let f32t = self.s.t.f32;
-        let mut halves = Vec::new();
-        for high in [false, true] {
-            let mut xs = Vec::new();
+        let mut halves=[None;2];
+        for (half,high) in [false,true].into_iter().enumerate() {
+            let mut xs=[None;3];
             for k in 0..n {
                 let h = self.packed_src(inst, k, high, float)?;
                 if float {
@@ -707,76 +552,27 @@ impl<'a> Lower<'a> {
                         let z = self.s.m.f32(0x8000_0000);
                         f = self.s.m.bin(c, Bin::Sub, z, f);
                     }
-                    xs.push(f);
+                    xs[k]=Some(f);
                 } else {
-                    xs.push(h);
+                    xs[k]=Some(h);
                 }
             }
-            let r = if float {
-                let mut f = match opcode {
-                    Operation::VPkAddF16 => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
-                    Operation::VPkMulF16 => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
-                    Operation::VPkMinF16 => self.max_min(false, xs[0], xs[1]),
-                    Operation::VPkMaxF16 => self.max_min(true, xs[0], xs[1]),
-                    // shortcut: FMad in f32, as v_fma_f16.
-                    _ => self.fmad(xs[0], xs[1], xs[2]),
-                };
-                if v.clamp {
-                    f = self.unary(7, f);
-                }
+            let a=xs[0].expect("packed first operand");
+            let b=xs[1].expect("packed second operand");
+            let r=if let Some((recipe,_,_))=float_recipe {
+                let mut f=self.half_float_arithmetic(inst,recipe,a,Some(b),xs[2]);
+                if v.clamp {f=self.unary(7,f);}
                 self.f16_narrow(f)
             } else {
-                let k16 = self.s.m.i32(16);
-                let sext = |l: &mut Self, x: V| {
-                    let t = l.s.m.bin(c, Bin::Shl, x, k16);
-                    l.s.m.bin(c, Bin::AShr, t, k16)
-                };
-                if matches!(opcode, Operation::VPkAddI16 | Operation::VPkAshrrevI16 | Operation::VPkMadI16 | Operation::VPkMaxI16 | Operation::VPkMinI16 | Operation::VPkSubI16) {
-                    for x in &mut xs {
-                        *x = sext(self, *x);
-                    }
-                }
-                let k15 = self.s.m.i32(15);
-                match opcode {
-                    Operation::VPkAddU16 | Operation::VPkAddI16 => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
-                    Operation::VPkSubU16 | Operation::VPkSubI16 => self.s.m.bin(c, Bin::Sub, xs[0], xs[1]),
-                    Operation::VPkMulLoU16 => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
-                    Operation::VPkMadU16 | Operation::VPkMadI16 => {
-                        let m = self.s.m.bin(c, Bin::Mul, xs[0], xs[1]);
-                        self.s.m.bin(c, Bin::Add, m, xs[2])
-                    }
-                    Operation::VPkLshlrevB16 | Operation::VPkLshrrevB16 | Operation::VPkAshrrevI16 => {
-                        let sh = self.s.m.bin(c, Bin::And, xs[0], k15);
-                        let o = match opcode {
-                            Operation::VPkLshlrevB16 => Bin::Shl,
-                            Operation::VPkLshrrevB16 => Bin::LShr,
-                            _ => Bin::AShr,
-                        };
-                        let x = if opcode == Operation::VPkAshrrevI16 {
-                            sext(self, xs[1])
-                        } else {
-                            xs[1]
-                        };
-                        self.s.m.bin(c, o, x, sh)
-                    }
-                    _ => {
-                        let p = match opcode {
-                            Operation::VPkMaxU16 => pred::IUGT,
-                            Operation::VPkMinU16 => pred::IULT,
-                            Operation::VPkMaxI16 => pred::SGT,
-                            _ => pred::SLT,
-                        };
-                        let t = self.s.m.cmp(c, p, xs[0], xs[1]);
-                        self.s.m.select(c, t, xs[0], xs[1])
-                    }
-                }
+                let (recipe,_)=int_recipe.expect("packed integer recipe");
+                recipe.emit(&mut Scalar32Dxil {module:&mut self.s.m,block:c},a,b,xs[2])
             };
-            let m = self.s.m.i32(0xFFFF);
-            halves.push(self.s.m.bin(c, Bin::And, r, m));
+            let mask=self.s.m.i32(0xffff);
+            halves[half]=Some(self.s.m.bin(c,Bin::And,r,mask));
         }
-        let k16 = self.s.m.i32(16);
-        let hi = self.s.m.bin(c, Bin::Shl, halves[1], k16);
-        let r = self.s.m.bin(c, Bin::Or, halves[0], hi);
+        let k16=self.s.m.i32(16);
+        let hi=self.s.m.bin(c,Bin::Shl,halves[1].expect("high half"),k16);
+        let r=self.s.m.bin(c,Bin::Or,halves[0].expect("low half"),hi);
         let Some(Operand::Vector { reg, .. }) = v.dst else {
             return Err("a packed result outside a VGPR");
         };

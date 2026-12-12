@@ -503,7 +503,7 @@ impl<'a> Lower<'a> {
             Operation::VFmaMixF32 | Operation::VFmaMixloF16 | Operation::VFmaMixhiF16 => {
                 // Each source is f32, or with op_sel_hi the low (op_sel: high)
                 // f16 half; neg_hi is the absolute value here.
-                let mut xs = Vec::new();
+                let mut xs=[None;3];
                 for i in 0..3 {
                     let op = v.src.get(i).ok_or("a missing operand")?;
                     let mut x = if v.opsel_hi >> i & 1 != 0 {
@@ -527,9 +527,10 @@ impl<'a> Lower<'a> {
                         let z = self.s.m.f32(0x8000_0000);
                         x = self.s.m.bin(c, Bin::Sub, z, x);
                     }
-                    xs.push(x);
+                    xs[i]=Some(x);
                 }
-                let mut r = self.fmad(xs[0], xs[1], xs[2]);
+                let mut r=Float32Op::Fma.emit(&mut Float32Dxil {lower:self,inst},
+                    xs[0].expect("mixed first operand"),xs[1],xs[2]);
                 if opcode == Operation::VFmaMixF32 {
                     return float(self, r);
                 }
@@ -583,7 +584,7 @@ impl<'a> Lower<'a> {
             Operation::VPackB32F16 => {
                 // Two f16 sources (op_sel: their high halves; abs and neg on
                 // the sign bit) into the low and high half.
-                let mut halves = Vec::new();
+                let mut halves=[None;2];
                 for k in 0..2 {
                     let op = v.src.get(k).ok_or("a missing operand")?;
                     let mut x = self.f16_operand(inst, op)?;
@@ -598,11 +599,10 @@ impl<'a> Lower<'a> {
                         let sign = self.s.m.i32(0x8000);
                         x = self.s.m.bin(c, Bin::Xor, x, sign);
                     }
-                    halves.push(x);
+                    halves[k]=Some(x);
                 }
-                let k16 = self.s.m.i32(16);
-                let hi = self.s.m.bin(c, Bin::Shl, halves[1], k16);
-                let r = self.s.m.bin(c, Bin::Or, halves[0], hi);
+                let r=pack_scalar16(&mut Scalar32Dxil {module:&mut self.s.m,block:c},
+                    false,false,halves[0].expect("low half"),halves[1].expect("high half"));
                 int(self, r)
             }
             Operation::VCvtF32F16 if v.opsel == 0 => {
