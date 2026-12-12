@@ -546,6 +546,9 @@ trait Scalar32Emitter {
     fn or_condition(&mut self, a: Self::Condition, b: Self::Condition) -> Self::Condition;
     fn and_condition(&mut self, a: Self::Condition, b: Self::Condition) -> Self::Condition;
     fn condition_word(&mut self, c: Self::Condition) -> Self::Word;
+    fn not_condition(&mut self, c: Self::Condition) -> Self::Condition;
+    fn xor_condition(&mut self, a: Self::Condition, b: Self::Condition) -> Self::Condition;
+    fn select_condition(&mut self, c: Self::Condition, a: Self::Condition, b: Self::Condition) -> Self::Condition;
 }
 
 /// Unsigned carry/borrow is shared by scalar and vector arithmetic. The
@@ -604,6 +607,9 @@ impl Scalar32Emitter for Scalar32Dxil<'_> {
     fn select(&mut self,c:V,a:V,b:V)->V { self.module.select(self.block,c,a,b) }
     fn or_condition(&mut self,a:V,b:V)->V { self.module.bin(self.block,Bin::Or,a,b) }
     fn and_condition(&mut self,a:V,b:V)->V { self.module.bin(self.block,Bin::And,a,b) }
+    fn not_condition(&mut self,c:V)->V { let t=self.module.bool(true); self.module.bin(self.block,Bin::Xor,c,t) }
+    fn xor_condition(&mut self,a:V,b:V)->V { self.module.bin(self.block,Bin::Xor,a,b) }
+    fn select_condition(&mut self,c:V,a:V,b:V)->V { self.module.select(self.block,c,a,b) }
     fn condition_word(&mut self,c:V)->V {
         let t = self.module.int(32);
         self.module.cast(self.block,Cast::ZExt,c,t)
@@ -639,6 +645,9 @@ mod nte2_scalar_production_tests {
         fn or_condition(&mut self,a:bool,b:bool)->bool { a || b }
         fn and_condition(&mut self,a:bool,b:bool)->bool { a && b }
         fn condition_word(&mut self,c:bool)->u32 { u32::from(c) }
+        fn not_condition(&mut self,c:bool)->bool {!c}
+        fn xor_condition(&mut self,a:bool,b:bool)->bool {a^b}
+        fn select_condition(&mut self,c:bool,a:bool,b:bool)->bool {if c {a}else{b}}
     }
 
     fn verify(a:u32,b:u32) {
@@ -889,6 +898,75 @@ mod nte2_scalar_production_tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn floating_classes_cover_every_half_pattern_and_f32_boundaries() {
+        fn reference(x:u32,half:bool)->u32 {
+            let (sign,exp,mant,emax,quiet)=if half {
+                (x>>15!=0,(x>>10)&31,x&1023,31,512)
+            }else{(x>>31!=0,(x>>23)&255,x&0x7fffff,255,0x400000)};
+            if exp==emax && mant!=0 {return u32::from(mant&quiet!=0);}
+            match (sign,exp==emax,exp==0,mant==0) {
+                (true,true,_,_)=>2,(false,true,_,_)=>9,
+                (true,_,true,true)=>5,(false,_,true,true)=>6,
+                (true,_,true,false)=>4,(false,_,true,false)=>7,
+                (true,_,_,_)=>3,(false,_,_,_)=>8,
+            }
+        }
+        for x in 0..=65535u32 {
+            let class=reference(x,true);
+            assert_eq!(float_class_word(&mut Cpu,x,true),class);
+            assert!(float_class_test(&mut Cpu,x,1<<class,true));
+            assert!(!float_class_test(&mut Cpu,x,!(1<<class),true));
+        }
+        for sign in [0,0x80000000u32] {
+            for exp in 0..=255u32 {
+                for mant in [0,1,0x3fffff,0x400000,0x7fffff] {
+                    let x=sign|(exp<<23)|mant;
+                    assert_eq!(float_class_word(&mut Cpu,x,false),reference(x,false));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn div_fixup_special_values_preserve_priority_and_payload() {
+        let values=[0,0x80000000,1,0x80000001,0x3f800000,0xbf800000,
+            0x7f7fffff,0xff7fffff,0x7f800000,0xff800000,
+            0x7f800123,0xff800456,0x7fc12345,0xffc54321];
+        for q in values {for d in values {for n in values {
+            let (qa,da,na)=(q&0x7fffffff,d&0x7fffffff,n&0x7fffffff);
+            let sign=(d^n)&0x80000000;
+            let inf=0x7f800000;
+            let expected=if na>inf {n|0x400000}
+                else if da>inf {d|0x400000}
+                else if (na==inf&&da==inf)||(na==0&&da==0) {0xffc00000}
+                else if na==inf||da==0 {sign|inf}
+                else if da==inf||na==0 {sign}
+                else if qa>inf {sign|inf}
+                else {sign|qa};
+            assert_eq!(div_fixup_word(&mut Cpu,q,d,n),expected);
+        }}}
+    }
+
+    #[test]
+    fn division_scale_flags_cover_all_exponent_pairs() {
+        for ne in 0..=255u32 {for de in 0..=255u32 {
+            // Nonzero mantissas also exercise subnormal and NaN inputs.
+            let n=(ne<<23)|1;
+            let d=0x80000000|(de<<23)|2;
+            let dt=de<=23;let dh=de>=232;
+            let nt=ne<=23||(de as i32-ne as i32>=96&&!dh);
+            let nh=ne>=232;
+            let valid=ne!=255&&de!=255;
+            assert_eq!(div_scale_flags(&mut Cpu,d,d,n),(dt&&valid,dh&&valid,((dt!=nt)||(dh!=nh))&&valid,false));
+            assert_eq!(div_scale_flags(&mut Cpu,n,d,n),(nt&&valid,nh&&valid,nt&&valid,false));
+        }}
+        for zero in [0,0x80000000] {
+            assert_eq!(div_scale_flags(&mut Cpu,zero,zero,0x3f800000),(false,false,false,true));
+            assert_eq!(div_scale_flags(&mut Cpu,zero,0x3f800000,zero),(false,false,false,true));
         }
     }
 

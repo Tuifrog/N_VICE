@@ -153,3 +153,138 @@ mod nte2_float_recipe_tests {
         assert_eq!(Float32Op::decode(Operation::VDivScaleF32),None);
     }
 }
+
+
+/// Bit-exact floating-point special cases. These recipes deliberately use
+/// integer operations so the driver cannot discard NaNs or signed zeros
+/// under its floating-point optimization policy.
+fn div_fixup_word<E: Scalar32Emitter>(e: &mut E, qi: E::Word, di: E::Word, ni: E::Word) -> E::Word {
+    let ksign=e.word(0x8000_0000);
+    let kabs=e.word(0x7fff_ffff);
+    let kinf=e.word(0x7f80_0000);
+    let quiet=e.word(0x0040_0000);
+    let invalid_nan=e.word(0xffc0_0000);
+    let zero=e.word(0);
+    let sign=e.bin(Bin::Xor,ni,di);
+    let sign=e.bin(Bin::And,sign,ksign);
+    let qa=e.bin(Bin::And,qi,kabs);
+    let da=e.bin(Bin::And,di,kabs);
+    let na=e.bin(Bin::And,ni,kabs);
+    let q_nan=e.cmp(pred::IUGT,qa,kinf);
+    let d_nan=e.cmp(pred::IUGT,da,kinf);
+    let n_nan=e.cmp(pred::IUGT,na,kinf);
+    let d_inf=e.cmp(pred::EQ,da,kinf);
+    let n_inf=e.cmp(pred::EQ,na,kinf);
+    let d_zero=e.cmp(pred::EQ,da,zero);
+    let n_zero=e.cmp(pred::EQ,na,zero);
+    let both_inf=e.and_condition(n_inf,d_inf);
+    let both_zero=e.and_condition(n_zero,d_zero);
+    let invalid=e.or_condition(both_inf,both_zero);
+    let make_inf=e.or_condition(n_inf,d_zero);
+    let make_zero=e.or_condition(d_inf,n_zero);
+    let signed_q=e.bin(Bin::Or,sign,qa);
+    let signed_inf=e.bin(Bin::Or,sign,kinf);
+    let n_qnan=e.bin(Bin::Or,ni,quiet);
+    let d_qnan=e.bin(Bin::Or,di,quiet);
+    // Keep the hardware priority: numerator NaN, denominator NaN,
+    // invalid division, infinity, zero, quotient NaN, signed quotient.
+    let r=e.select(q_nan,signed_inf,signed_q);
+    let r=e.select(make_zero,sign,r);
+    let r=e.select(make_inf,signed_inf,r);
+    let r=e.select(invalid,invalid_nan,r);
+    let r=e.select(d_nan,d_qnan,r);
+    e.select(n_nan,n_qnan,r)
+}
+
+fn float_exponent<E: Scalar32Emitter>(e:&mut E, x:E::Word)->E::Word {
+    let shift=e.word(23);
+    let mask=e.word(255);
+    let x=e.bin(Bin::LShr,x,shift);
+    e.bin(Bin::And,x,mask)
+}
+
+/// DIV_SCALE returns independent up/down predicates, its carry flag and
+/// the zero-input override. Keep arithmetic scaling in the float backend.
+fn div_scale_flags<E:Scalar32Emitter>(e:&mut E,ai:E::Word,di:E::Word,ni:E::Word)
+    -> (E::Condition,E::Condition,E::Condition,E::Condition)
+{
+    let ne=float_exponent(e,ni);
+    let de=float_exponent(e,di);
+    let mask=e.word(0x7fff_ffff);
+    let na=e.bin(Bin::And,ni,mask);
+    let da=e.bin(Bin::And,di,mask);
+    let zero=e.word(0);
+    let nz=e.cmp(pred::EQ,na,zero);
+    let dz=e.cmp(pred::EQ,da,zero);
+    let any_zero=e.or_condition(nz,dz);
+    let k255=e.word(255);
+    let sn=e.cmp(pred::EQ,ne,k255);
+    let sd=e.cmp(pred::EQ,de,k255);
+    let special=e.or_condition(sn,sd);
+    let special=e.or_condition(special,any_zero);
+    let is_den=e.cmp(pred::EQ,ai,di);
+    let diff=e.bin(Bin::Sub,de,ne);
+    let k23=e.word(23);let k232=e.word(232);let k96=e.word(96);
+    let dt=e.cmp(pred::IULE,de,k23);
+    let dh=e.cmp(pred::IUGE,de,k232);
+    let nt=e.cmp(pred::IULE,ne,k23);
+    let nh=e.cmp(pred::IUGE,ne,k232);
+    let gap=e.cmp(pred::SGE,diff,k96);
+    let not_dh=e.not_condition(dh);
+    let gap=e.and_condition(gap,not_dh);
+    let nt=e.or_condition(nt,gap);
+    let up_raw=e.select_condition(is_den,dt,nt);
+    let down_raw=e.select_condition(is_den,dh,nh);
+    let valid=e.not_condition(special);
+    let up=e.and_condition(up_raw,valid);
+    let down=e.and_condition(down_raw,valid);
+    let xt=e.xor_condition(dt,nt);
+    let xh=e.xor_condition(dh,nh);
+    let uncancelled=e.or_condition(xt,xh);
+    let flag=e.select_condition(is_den,uncancelled,up_raw);
+    let flag=e.and_condition(flag,valid);
+    (up,down,flag,any_zero)
+}
+
+/// AMD's ten IEEE class bits, common to FP16 and FP32. The selected
+/// class number is always 0..9 and cannot produce an invalid shift.
+fn float_class_word<E:Scalar32Emitter>(e:&mut E,x:E::Word,f16:bool)->E::Word {
+    let (exp_sh,sign_sh,exp_mask,mant_mask,quiet_bit)=if f16 {
+        (10,15,31,0x03ff,0x0200)
+    } else {(23,31,255,0x007f_ffff,0x0040_0000)};
+    let exp_sh=e.word(exp_sh);let sign_sh=e.word(sign_sh);
+    let exp_mask=e.word(exp_mask);let mant_mask=e.word(mant_mask);
+    let quiet_bit=e.word(quiet_bit);
+    let exp=e.bin(Bin::LShr,x,exp_sh);
+    let exp=e.bin(Bin::And,exp,exp_mask);
+    let mant=e.bin(Bin::And,x,mant_mask);
+    let neg=e.bin(Bin::LShr,x,sign_sh);
+    let zero=e.word(0);
+    let e0=e.cmp(pred::EQ,exp,zero);
+    let emax=e.cmp(pred::EQ,exp,exp_mask);
+    let m0=e.cmp(pred::EQ,mant,zero);
+    let q=e.bin(Bin::And,x,quiet_bit);
+    let q=e.cmp(pred::NE,q,zero);
+    let normal=e.word(8);let inf=e.word(9);
+    let zclass=e.word(6);let denorm=e.word(7);
+    let t=e.select(m0,zclass,denorm);
+    let t=e.select(e0,t,normal);
+    let t=e.select(emax,inf,t);
+    let eleven=e.word(11);
+    let mirrored=e.bin(Bin::Sub,eleven,t);
+    let is_neg=e.cmp(pred::NE,neg,zero);
+    let t=e.select(is_neg,mirrored,t);
+    let one=e.word(1);
+    let nan_class=e.select(q,one,zero);
+    let nonzero_m=e.not_condition(m0);
+    let nan=e.and_condition(nonzero_m,emax);
+    e.select(nan,nan_class,t)
+}
+
+fn float_class_test<E:Scalar32Emitter>(e:&mut E,x:E::Word,mask:E::Word,f16:bool)->E::Condition {
+    let class=float_class_word(e,x,f16);
+    let bit=e.bin(Bin::LShr,mask,class);
+    let one=e.word(1);let zero=e.word(0);
+    let bit=e.bin(Bin::And,bit,one);
+    e.cmp(pred::NE,bit,zero)
+}
