@@ -1102,6 +1102,16 @@ mod nte2_scalar_production_tests {
                 (Operation::VMaxI16,sa.max(sb) as u16 as u32),
                 (Operation::VMinU16,a.min(b)),
                 (Operation::VMaxU16,a.max(b)),
+                (Operation::VAddNcI16,sa.wrapping_add(sb) as u16 as u32),
+                (Operation::VSubNcI16,sa.wrapping_sub(sb) as u16 as u32),
+                (Operation::VMadI16,sa.wrapping_mul(sb).wrapping_add(c as i16) as u16 as u32),
+                (Operation::VMadU16,a.wrapping_mul(b).wrapping_add(c)),
+                (Operation::VMin3I16,sa.min(sb).min(c as i16) as u16 as u32),
+                (Operation::VMax3I16,sa.max(sb).max(c as i16) as u16 as u32),
+                (Operation::VMed3I16,sa.min(sb).max(sa.max(sb).min(c as i16)) as u16 as u32),
+                (Operation::VMin3U16,a.min(b).min(c)),
+                (Operation::VMax3U16,a.max(b).max(c)),
+                (Operation::VMed3U16,a.min(b).max(a.max(b).min(c))),
             ] {
                 let (op,n)=HalfIntOp::decode(opcode).unwrap();
                 let result=op.emit(&mut Cpu,a,b,(n==3).then_some(c));
@@ -1377,6 +1387,36 @@ mod nte2_scalar_production_tests {
             assert_eq!(quad_mask_word(&mut Cpu,seed),compressed);
             assert_eq!(whole_quad_word(&mut Cpu,seed),expanded);
         }
+    }
+
+    #[test]
+    fn frexp_half_and_float_recompose_exactly() {
+        let check=|bits:u32,half:bool| {
+            let mask=if half{0x3ff}else{0x7fffff};
+            let fraction=bits&mask;
+            let leading=if fraction==0 {u32::MAX}else{fraction.leading_zeros()};
+            let (mantissa,exp)=frexp_word(&mut Cpu,bits,leading,half);
+            let sign=if half{0x8000}else{0x80000000};
+            let max=if half{0x7c00}else{0x7f800000};
+            let mag=bits&!sign;
+            if mag==0||mag>=max {
+                assert_eq!((mantissa,exp),(bits,0));return;
+            }
+            let value=|word:u32| {
+                if !half {return f64::from(f32::from_bits(word));}
+                let e=(word>>10)&31;let f=word&1023;
+                let abs=if e==0 {f64::from(f)*2f64.powi(-24)}
+                    else{f64::from(f|1024)*2f64.powi(e as i32-25)};
+                if word&0x8000!=0{-abs}else{abs}
+            };
+            let m=value(mantissa);
+            assert!((0.5..1.0).contains(&m.abs()));
+            assert_eq!(m*2f64.powi(exp as i32),value(bits));
+        };
+        for bits in 0..=65535 {check(bits,true);}
+        for sign in [0,0x80000000] {for exp in 0..256u32 {
+            for frac in [0,1,0x3fffff,0x7fffff] {check(sign|(exp<<23)|frac,false);}
+        }}
     }
 
     #[test]

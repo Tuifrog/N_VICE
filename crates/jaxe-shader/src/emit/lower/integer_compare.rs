@@ -29,9 +29,19 @@ impl<'a> Lower<'a> {
                 let w = m31(self, w);
                 self.bfe(a, off, w, opcode == Operation::VBfeI32)
             }
-            Operation::VMulHiU32 | Operation::VMulHiI32 => {
-                let (a, b) = (s(self, 0)?, s(self, 1)?);
-                self.mul_hi(a, b, opcode == Operation::VMulHiI32)
+            Operation::VMulHiU32 | Operation::VMulHiI32
+            | Operation::VMulHiU32U24 | Operation::VMulHiI32I24 => {
+                let (mut a,mut b)=(s(self,0)?,s(self,1)?);
+                let signed=matches!(opcode,Operation::VMulHiI32|Operation::VMulHiI32I24);
+                if matches!(opcode,Operation::VMulHiU32U24|Operation::VMulHiI32I24) {
+                    let sh=self.s.m.i32(8);
+                    a=self.s.m.bin(c,Bin::Shl,a,sh);
+                    b=self.s.m.bin(c,Bin::Shl,b,sh);
+                    let shift=if signed{Bin::AShr}else{Bin::LShr};
+                    a=self.s.m.bin(c,shift,a,sh);
+                    b=self.s.m.bin(c,shift,b,sh);
+                }
+                self.mul_hi(a,b,signed)
             }
             Operation::VBfrevB32 => {
                 let a = s(self, 0)?;
@@ -266,7 +276,7 @@ fn vector32_recipe(opcode:Operation)->Option<(Scalar32Op,bool)> {
         Operation::VAddNcU32=>(Add(false),false),
         Operation::VSubNcU32=>(Sub(false),false),
         Operation::VSubrevNcU32=>(Sub(false),true),
-        Operation::VMulLoU32=>(Mul,false),
+        Operation::VMulLoU32|Operation::VMulLoI32=>(Mul,false),
         Operation::VLshlrevB32=>(Shift(Bin::Shl),true),
         Operation::VLshrrevB32=>(Shift(Bin::LShr),true),
         Operation::VAshrrevI32=>(Shift(Bin::AShr),true),

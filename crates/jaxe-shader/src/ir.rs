@@ -290,18 +290,28 @@ fn resolve_scalar_relative_moves(
                 fact=imm.map_or(M0Fact::Unknown,|value|M0Fact::Exact(i32::from(value as i16) as u32));
                 continue;
             }
-            if op==Operation::SAndB32 {
+            if matches!(op,Operation::SAndB32|Operation::SOrB32|Operation::SXorB32|Operation::SLshlB32|Operation::SLshrB32) {
                 let operand_fact=|o:&Operand|match *o {
                     Operand::Scalar{code:M0,..}=>fact,
                     _=>constant(o).map_or(M0Fact::Unknown,M0Fact::Exact),
                 };
                 fact=match src.as_slice() {
-                    [a,b]=>match (operand_fact(a),operand_fact(b)) {
-                        (M0Fact::Exact(a),M0Fact::Exact(b))=>M0Fact::Exact(a&b),
-                        (M0Fact::Exact(a)|M0Fact::Bits(a),M0Fact::Exact(b)|M0Fact::Bits(b))=>M0Fact::Bits(a&b),
-                        (M0Fact::Exact(a)|M0Fact::Bits(a),_)|(_,M0Fact::Exact(a)|M0Fact::Bits(a))=>M0Fact::Bits(a),
-                        _=>M0Fact::Unknown,
-                    },
+                    [a,b]=>{
+                        let (a,b)=(operand_fact(a),operand_fact(b));
+                        let bits=|f|match f {M0Fact::Exact(x)|M0Fact::Bits(x)=>x,M0Fact::Unknown=>u32::MAX};
+                        match (op,a,b) {
+                            (Operation::SAndB32,M0Fact::Exact(a),M0Fact::Exact(b))=>M0Fact::Exact(a&b),
+                            (Operation::SOrB32,M0Fact::Exact(a),M0Fact::Exact(b))=>M0Fact::Exact(a|b),
+                            (Operation::SXorB32,M0Fact::Exact(a),M0Fact::Exact(b))=>M0Fact::Exact(a^b),
+                            (Operation::SAndB32,a,b)=>M0Fact::Bits(bits(a)&bits(b)),
+                            (Operation::SOrB32|Operation::SXorB32,a,b)=>M0Fact::Bits(bits(a)|bits(b)),
+                            (Operation::SLshlB32|Operation::SLshrB32,a,M0Fact::Exact(b))=>{
+                                let shift=|a:u32|if op==Operation::SLshlB32{a.wrapping_shl(b&31)}else{a.wrapping_shr(b&31)};
+                                match a {M0Fact::Exact(a)=>M0Fact::Exact(shift(a)),a=>M0Fact::Bits(shift(bits(a)))}
+                            }
+                            _=>M0Fact::Unknown,
+                        }
+                    }
                     _=>M0Fact::Unknown,
                 };
                 if matches!(fact,M0Fact::Bits(0)){fact=M0Fact::Exact(0);}

@@ -444,7 +444,7 @@ fn half_float_recipe(op:Operation)->Option<(Float32Op,usize,bool)> {
         Operation::VMulF16|Operation::VPkMulF16=>(Mul,2,false),
         Operation::VMaxF16|Operation::VPkMaxF16=>(Max,2,false),
         Operation::VMinF16|Operation::VPkMinF16=>(Min,2,false),
-        Operation::VFmaF16|Operation::VPkFmaF16=>(Fma,3,false),
+        Operation::VFmaF16|Operation::VPkFmaF16|Operation::VFmamkF16|Operation::VFmaakF16=>(Fma,3,false),
         Operation::VFmacF16|Operation::VPkFmacF16=>(Fma,2,true),
         Operation::VMax3F16=>(Max3,3,false),
         Operation::VMin3F16=>(Min3,3,false),
@@ -514,7 +514,9 @@ mod nte2_half_float_tests {
         ] {
             assert_eq!(half_float_recipe(half),Float32Op::decode(single));
         }
-        assert!(half_float_recipe(Operation::VPkFmacF16).is_none());
+        assert_eq!(half_float_recipe(Operation::VPkFmacF16),Float32Op::decode(Operation::VFmacF32));
+        assert_eq!(half_float_recipe(Operation::VFmamkF16),Float32Op::decode(Operation::VFmamkF32));
+        assert_eq!(half_float_recipe(Operation::VFmaakF16),Float32Op::decode(Operation::VFmaakF32));
     }
 }
 
@@ -847,4 +849,56 @@ fn f32_to_int_word<E:Scalar32Emitter>(e:&mut E,bits:E::Word,unsigned:bool)->E::W
         e.select(overflow,saturated,value)
     };
     e.select(nan,zero,value)
+}
+
+
+/// Separate the IEEE significand and exponent without a logarithm or
+/// floating-point division. The leading count is the number of zeros before
+/// the first bit in the fraction (DXIL firstbitHi). Mask every shift.
+/// Handles binary16 and binary32, including zeros, NaNs and subnormals.
+fn frexp_word<E:Scalar32Emitter>(e:&mut E,bits:E::Word,leading:E::Word,half:bool)->(E::Word,E::Word) {
+    let (fraction_bits,frac_mask,sign_mask,exp_max,bias)=if half {
+        (10,0x3ff,0x8000,31,15)
+    }else{(23,0x7fffff,0x80000000,255,127)};
+    let zero=e.word(0);
+    let fraction_mask=e.word(frac_mask);
+    let sign_mask=e.word(sign_mask);
+    let shift=e.word(fraction_bits);
+    let max=e.word(exp_max);
+    let fraction=e.bin(Bin::And,bits,fraction_mask);
+    let sign=e.bin(Bin::And,bits,sign_mask);
+    let exponent=e.bin(Bin::LShr,bits,shift);
+    let exponent=e.bin(Bin::And,exponent,max);
+    let sub=e.cmp(pred::EQ,exponent,zero);
+    let empty=e.cmp(pred::EQ,fraction,zero);
+    let zero_input=e.and_condition(sub,empty);
+    let nonfinite=e.cmp(pred::EQ,exponent,max);
+    let special=e.or_condition(zero_input,nonfinite);
+    let normal_shift=e.word(31-fraction_bits);
+    let shift=e.bin(Bin::Sub,leading,normal_shift);
+    let mask=e.word(31);
+    let shift=e.bin(Bin::And,shift,mask);
+    let normalized=e.bin(Bin::Shl,fraction,shift);
+    let normalized=e.bin(Bin::And,normalized,fraction_mask);
+    let frac=e.select(sub,normalized,fraction);
+    let fixed=e.word((bias-1)<<fraction_bits);
+    let mantissa=e.bin(Bin::Or,sign,fixed);
+    let mantissa=e.bin(Bin::Or,mantissa,frac);
+    let mantissa=e.select(special,bits,mantissa);
+    let adj=e.word(bias-1);
+    let normal_exp=e.bin(Bin::Sub,exponent,adj);
+    let sub_bias=e.word(2u32.wrapping_sub(bias));
+    let sub_exp=e.bin(Bin::Sub,sub_bias,shift);
+    let exponent=e.select(sub,sub_exp,normal_exp);
+    (mantissa,e.select(special,zero,exponent))
+}
+
+impl<'a> Lower<'a> {
+    fn frexp_bits(&mut self,bits:V,half:bool)->(V,V) {
+        let c=self.cur;
+        let mask=self.s.m.i32(if half{0x3ff}else{0x7fffff});
+        let fraction=self.s.m.bin(c,Bin::And,bits,mask);
+        let leading=BitIntrinsic::FirstHighUnsigned.emit(self,fraction);
+        frexp_word(&mut Scalar32Dxil {module:&mut self.s.m,block:c},bits,leading,half)
+    }
 }

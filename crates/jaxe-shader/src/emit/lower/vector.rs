@@ -312,6 +312,25 @@ impl<'a> Lower<'a> {
                 let r = self.read_lane(x, from);
                 int(self, r)
             }
+            Operation::VFrexpMantF32 | Operation::VFrexpExpI32F32 => {
+                let a=f(self,0)?;
+                let bits=self.as_int(a);
+                let (mantissa,exp)=self.frexp_bits(bits,false);
+                if opcode==Operation::VFrexpMantF32 {
+                    let r=self.as_float(mantissa);
+                    float(self,r)
+                }else{int(self,exp)}
+            }
+            Operation::VCvtOffF32I4 => {
+                let a=s(self,0)?;
+                let sh=self.s.m.i32(28);
+                let a=self.s.m.bin(c,Bin::Shl,a,sh);
+                let a=self.s.m.bin(c,Bin::AShr,a,sh);
+                let a=self.s.m.cast(c,Cast::SiToFp,a,self.s.t.f32);
+                let factor=self.s.m.f32(0.0625f32.to_bits());
+                let r=self.s.m.bin(c,Bin::Mul,a,factor);
+                float(self,r)
+            }
             Operation::VCvtF32F64 => {
                 let (lo, hi) = self.f64_pair(inst, 0)?;
                 let bits = self.f64_to_f32_bits(lo, hi);

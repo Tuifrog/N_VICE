@@ -211,7 +211,8 @@ impl<'a> Lower<'a> {
         }
         if half_float_recipe(opcode).is_none() && HalfIntOp::decode(opcode).is_none()
             && !matches!(opcode,Operation::VCvtF16F32|Operation::VCvtF32F16|Operation::VCvtF16U16|Operation::VCvtF16I16
-                |Operation::VCvtU16F16|Operation::VCvtI16F16|Operation::VCvtNormI16F16|Operation::VCvtNormU16F16) {
+                |Operation::VCvtU16F16|Operation::VCvtI16F16|Operation::VCvtNormI16F16|Operation::VCvtNormU16F16
+                |Operation::VFrexpMantF16|Operation::VFrexpExpI16F16) {
             return None;
         }
         Some(self.valu16_op(inst,opcode,guard))
@@ -224,6 +225,14 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let i32t = self.s.t.i32;
         let f32t = self.s.t.f32;
+        if matches!(opcode,Operation::VFrexpMantF16|Operation::VFrexpExpI16F16) {
+            if v.clamp||v.omod!=0 {return Err("output modifiers on half frexp");}
+            let mut bits=self.half_src(inst,0)?;
+            if v.abs&1!=0 {let m=self.s.m.i32(0x7fff);bits=self.s.m.bin(c,Bin::And,bits,m);}
+            if v.neg&1!=0 {let m=self.s.m.i32(0x8000);bits=self.s.m.bin(c,Bin::Xor,bits,m);}
+            let (mantissa,exp)=self.frexp_bits(bits,true);
+            return self.write_half(inst,if opcode==Operation::VFrexpMantF16{mantissa}else{exp},guard);
+        }
         if opcode == Operation::VCvtF32F16 {
             let f = self.half_fsrc(inst, 0)?;
             return self.write_f(inst, f, guard);
@@ -312,9 +321,10 @@ impl<'a> Lower<'a> {
         if v.clamp || v.omod != 0 || v.abs != 0 || v.neg != 0 {
             return Err("modifiers on a 16-bit integer operation");
         }
-        let (recipe,_)=HalfIntOp::decode(opcode).ok_or("a 16-bit integer operation")?;
+        let (recipe,arity)=HalfIntOp::decode(opcode).ok_or("a 16-bit integer operation")?;
         let (a,b)=(self.half_src(inst,0)?,self.half_src(inst,1)?);
-        let r=recipe.emit(&mut Scalar32Dxil {module:&mut self.s.m,block:c},a,b,None);
+        let third=if arity==3 {Some(self.half_src(inst,2)?)}else{None};
+        let r=recipe.emit(&mut Scalar32Dxil {module:&mut self.s.m,block:c},a,b,third);
         self.write_half(inst, r, guard)
     }
 

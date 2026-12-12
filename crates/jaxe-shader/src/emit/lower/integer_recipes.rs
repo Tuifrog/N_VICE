@@ -275,15 +275,15 @@ mod nte2_wide_shift_tests {
 
 /// Low-half arithmetic is shared between ordinary and packed VALU.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum HalfIntOp { Binary(Bin), Mad, Shift(Bin), MinMax(u8) }
+enum HalfIntOp { Binary(Bin), Mad, Shift(Bin), MinMax(u8), MinMax3(bool,u8) }
 impl HalfIntOp {
     fn decode(op:Operation)->Option<(Self,usize)> {
         use HalfIntOp::*;
         Some(match op {
-            Operation::VAddNcU16|Operation::VPkAddU16|Operation::VPkAddI16=>(Binary(Bin::Add),2),
-            Operation::VSubNcU16|Operation::VPkSubU16|Operation::VPkSubI16=>(Binary(Bin::Sub),2),
+            Operation::VAddNcU16|Operation::VAddNcI16|Operation::VPkAddU16|Operation::VPkAddI16=>(Binary(Bin::Add),2),
+            Operation::VSubNcU16|Operation::VSubNcI16|Operation::VPkSubU16|Operation::VPkSubI16=>(Binary(Bin::Sub),2),
             Operation::VMulLoU16|Operation::VPkMulLoU16=>(Binary(Bin::Mul),2),
-            Operation::VPkMadU16|Operation::VPkMadI16=>(Mad,3),
+            Operation::VMadU16|Operation::VMadI16|Operation::VPkMadU16|Operation::VPkMadI16=>(Mad,3),
             Operation::VLshlrevB16|Operation::VPkLshlrevB16=>(Shift(Bin::Shl),2),
             Operation::VLshrrevB16|Operation::VPkLshrrevB16=>(Shift(Bin::LShr),2),
             Operation::VAshrrevI16|Operation::VPkAshrrevI16=>(Shift(Bin::AShr),2),
@@ -291,6 +291,12 @@ impl HalfIntOp {
             Operation::VMinU16|Operation::VPkMinU16=>(MinMax(pred::IULT),2),
             Operation::VMaxI16|Operation::VPkMaxI16=>(MinMax(pred::SGT),2),
             Operation::VMinI16|Operation::VPkMinI16=>(MinMax(pred::SLT),2),
+            Operation::VMin3U16=>(MinMax3(false,0),3),
+            Operation::VMax3U16=>(MinMax3(false,1),3),
+            Operation::VMed3U16=>(MinMax3(false,2),3),
+            Operation::VMin3I16=>(MinMax3(true,0),3),
+            Operation::VMax3I16=>(MinMax3(true,1),3),
+            Operation::VMed3I16=>(MinMax3(true,2),3),
             _=>return None,
         })
     }
@@ -318,6 +324,11 @@ impl HalfIntOp {
                 let (a,b)=if matches!(p,pred::SLT|pred::SGT) {(sext(e,a),sext(e,b))}else{(a,b)};
                 let c=e.cmp(p,a,b);
                 e.select(c,a,b)
+            }
+            Self::MinMax3(signed,kind)=>{
+                let c=c.expect("third half operand");
+                let (a,b,c)=if signed {(sext(e,a),sext(e,b),sext(e,c))}else{(a,b,c)};
+                IntegerRecipe::MinMax3(signed,kind).emit(e,a,b,Some(c))
             }
         }
     }
