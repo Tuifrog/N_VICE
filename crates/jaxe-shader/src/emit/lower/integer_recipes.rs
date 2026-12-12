@@ -199,3 +199,75 @@ fn integer_predicate(relation:Relation,signed:bool)->Option<u8> {
         _=>return None,
     })
 }
+
+
+/// Shared typed shift semantics for SALU and VALU 64-bit arithmetic.
+/// Keep native i64 lowering; splitting into two shifts could increase the
+/// generated instruction count and change the host optimization policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WideShift { Left, LogicalRight, ArithmeticRight }
+impl WideShift {
+    fn decode(op:Operation)->Option<Self> {
+        Some(match op {
+            Operation::SLshlB64|Operation::VLshlrevB64=>Self::Left,
+            Operation::SLshrB64|Operation::VLshrrevB64=>Self::LogicalRight,
+            Operation::SAshrI64|Operation::VAshrrevI64=>Self::ArithmeticRight,
+            _=>return None,
+        })
+    }
+    fn emit<E:WideShiftEmitter>(self,e:&mut E,x:E::Wide,n:E::Word)->E::Wide {
+        let n=e.mask_count(n);
+        let op=match self {Self::Left=>Bin::Shl,Self::LogicalRight=>Bin::LShr,Self::ArithmeticRight=>Bin::AShr};
+        e.shift(op,x,n)
+    }
+}
+trait WideShiftEmitter {
+    type Word:Copy;
+    type Wide:Copy;
+    fn mask_count(&mut self,n:Self::Word)->Self::Wide;
+    fn shift(&mut self,op:Bin,x:Self::Wide,n:Self::Wide)->Self::Wide;
+}
+impl WideShiftEmitter for Scalar32Dxil<'_> {
+    type Word=V;type Wide=V;
+    fn mask_count(&mut self,n:V)->V {
+        let k63=self.module.i32(63);
+        let n=self.module.bin(self.block,Bin::And,n,k63);
+        let ty=self.module.int(64);
+        self.module.cast(self.block,Cast::ZExt,n,ty)
+    }
+    fn shift(&mut self,op:Bin,x:V,n:V)->V {self.module.bin(self.block,op,x,n)}
+}
+
+#[cfg(test)]
+mod nte2_wide_shift_tests {
+    use super::*;
+    struct CpuWide;
+    impl WideShiftEmitter for CpuWide {
+        type Word=u32;type Wide=u64;
+        fn mask_count(&mut self,n:u32)->u64 {u64::from(n&63)}
+        fn shift(&mut self,op:Bin,x:u64,n:u64)->u64 {
+            match op {Bin::Shl=>x<<n,Bin::LShr=>x>>n,Bin::AShr=>((x as i64)>>n)as u64,_=>panic!("wide shift")}
+        }
+    }
+    #[test]
+    fn scalar_and_vector_shifts_preserve_all_counts() {
+        for (scalar,vector,kind) in [
+            (Operation::SLshlB64,Operation::VLshlrevB64,WideShift::Left),
+            (Operation::SLshrB64,Operation::VLshrrevB64,WideShift::LogicalRight),
+            (Operation::SAshrI64,Operation::VAshrrevI64,WideShift::ArithmeticRight),
+        ] {
+            assert_eq!(WideShift::decode(scalar),Some(kind));
+            assert_eq!(WideShift::decode(vector),Some(kind));
+            for x in [0,1,0xffffffff,0x100000000,0x7fffffffffffffff,0x8000000000000000,u64::MAX,0x123456789abcdef0] {
+                for n in (0..=255u32).chain([0x80000000,u32::MAX]) {
+                    let expected=match kind {
+                        WideShift::Left=>x.wrapping_shl(n),
+                        WideShift::LogicalRight=>x.wrapping_shr(n),
+                        WideShift::ArithmeticRight=>(x as i64).wrapping_shr(n) as u64,
+                    };
+                    assert_eq!(kind.emit(&mut CpuWide,x,n),expected);
+                }
+            }
+        }
+    }
+}

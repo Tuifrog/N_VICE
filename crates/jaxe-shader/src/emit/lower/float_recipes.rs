@@ -1,7 +1,7 @@
 // Production NTE2 floating-point arithmetic recipes. These preserve the
 // exact existing DXIL primitive choices, including non-fused MAD and the
-// signed-zero/NaN policy of MIN/MAX. Division fixup, cube and conversions
-// have separate lowering because they also manipulate integer flags.
+// signed-zero/NaN policy of MIN/MAX. Complex division and cube-map
+// operations use additional shared recipes below.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Float32Op {
     Add, Sub, SubRev, Mul, LegacyMul, Min, Max, Fma, Mad, LegacyMad,
@@ -287,4 +287,146 @@ fn float_class_test<E:Scalar32Emitter>(e:&mut E,x:E::Word,mask:E::Word,f16:bool)
     let one=e.word(1);let zero=e.word(0);
     let bit=e.bin(Bin::And,bit,one);
     e.cmp(pred::NE,bit,zero)
+}
+
+
+/// Cube-map coordinate operations have a fixed tie order: Z, then Y, then X.
+/// Keep ordered comparisons and negative-zero subtraction identical to the
+/// established DXIL lowering; don't substitute fast-math comparisons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CubeOp { Id, Sc, Tc, Ma }
+impl CubeOp {
+    fn decode(op:Operation)->Option<Self> {
+        Some(match op {
+            Operation::VCubeidF32=>Self::Id,
+            Operation::VCubescF32=>Self::Sc,
+            Operation::VCubetcF32=>Self::Tc,
+            Operation::VCubemaF32=>Self::Ma,
+            _=>return None,
+        })
+    }
+    fn emit<E:CubeEmitter>(self,e:&mut E,x:E::Float,y:E::Float,z:E::Float)->E::Float {
+        let ax=e.abs(x);let ay=e.abs(y);let az=e.abs(z);
+        let zx=e.compare(pred::OGE,az,ax);
+        let zy=e.compare(pred::OGE,az,ay);
+        let zmaj=e.and(zx,zy);
+        let ymaj=e.compare(pred::OGE,ay,ax);
+        let pick=|e:&mut E,zv,yv,xv|{
+            let t=e.choose(ymaj,yv,xv);
+            e.choose(zmaj,zv,t)
+        };
+        match self {
+            Self::Id=>{
+                // Selecting the dominant coordinate first needs only one
+                // sign comparison rather than one comparison per axis.
+                let major=pick(e,z,y,x);
+                let zero=e.constant(0.0);
+                let neg=e.compare(pred::OLT,major,zero);
+                let four=e.constant(4.0);let two=e.constant(2.0);
+                let face=pick(e,four,two,zero);
+                let one=e.constant(1.0);
+                let negative_face=e.arithmetic(Bin::Add,face,one);
+                e.choose(neg,negative_face,face)
+            }
+            Self::Sc=>{
+                let zero=e.constant(0.0);
+                let nz=e.compare(pred::OLT,z,zero);
+                let nx=e.compare(pred::OLT,x,zero);
+                let minus_zero=e.constant(-0.0);
+                let mx=e.arithmetic(Bin::Sub,minus_zero,x);
+                let mz=e.arithmetic(Bin::Sub,minus_zero,z);
+                let zf=e.choose(nz,mx,x);
+                let xf=e.choose(nx,z,mz);
+                pick(e,zf,x,xf)
+            }
+            Self::Tc=>{
+                let zero=e.constant(0.0);
+                let ny=e.compare(pred::OLT,y,zero);
+                let minus_zero=e.constant(-0.0);
+                let my=e.arithmetic(Bin::Sub,minus_zero,y);
+                let mz=e.arithmetic(Bin::Sub,minus_zero,z);
+                let yf=e.choose(ny,mz,z);
+                pick(e,my,yf,my)
+            }
+            Self::Ma=>{
+                let major=pick(e,z,y,x);
+                let two=e.constant(2.0);
+                e.arithmetic(Bin::Mul,major,two)
+            }
+        }
+    }
+}
+
+trait CubeEmitter {
+    type Float:Copy;
+    type Condition:Copy;
+    fn constant(&mut self,v:f32)->Self::Float;
+    fn abs(&mut self,v:Self::Float)->Self::Float;
+    fn arithmetic(&mut self,op:Bin,a:Self::Float,b:Self::Float)->Self::Float;
+    fn compare(&mut self,p:u8,a:Self::Float,b:Self::Float)->Self::Condition;
+    fn and(&mut self,a:Self::Condition,b:Self::Condition)->Self::Condition;
+    fn choose(&mut self,c:Self::Condition,a:Self::Float,b:Self::Float)->Self::Float;
+}
+impl CubeEmitter for Float32Dxil<'_,'_,'_> {
+    type Float=V;type Condition=V;
+    fn constant(&mut self,v:f32)->V {self.lower.s.m.f32(v.to_bits())}
+    fn abs(&mut self,v:V)->V {self.lower.unary(6,v)}
+    fn arithmetic(&mut self,op:Bin,a:V,b:V)->V {self.lower.s.m.bin(self.lower.cur,op,a,b)}
+    fn compare(&mut self,p:u8,a:V,b:V)->V {self.lower.s.m.cmp(self.lower.cur,p,a,b)}
+    fn and(&mut self,a:V,b:V)->V {self.lower.s.m.bin(self.lower.cur,Bin::And,a,b)}
+    fn choose(&mut self,c:V,a:V,b:V)->V {self.lower.s.m.select(self.lower.cur,c,a,b)}
+}
+
+#[cfg(test)]
+mod nte2_cube_recipe_tests {
+    use super::*;
+    struct CpuCube;
+    impl CubeEmitter for CpuCube {
+        type Float=f32;type Condition=bool;
+        fn constant(&mut self,v:f32)->f32 {v}
+        fn abs(&mut self,v:f32)->f32 {v.abs()}
+        fn arithmetic(&mut self,op:Bin,a:f32,b:f32)->f32 {
+            match op {Bin::Add=>a+b,Bin::Sub=>a-b,Bin::Mul=>a*b,_=>panic!("cube operation")}
+        }
+        fn compare(&mut self,p:u8,a:f32,b:f32)->bool {
+            match p {pred::OGE=>a>=b,pred::OLT=>a<b,_=>panic!("cube predicate")}
+        }
+        fn and(&mut self,a:bool,b:bool)->bool {a&&b}
+        fn choose(&mut self,c:bool,a:f32,b:f32)->f32 {if c {a}else{b}}
+    }
+
+    // Independent reference to the previous per-face formulas, including
+    // ordered tie comparisons and the original sign test for each axis.
+    fn reference(op:CubeOp,x:f32,y:f32,z:f32)->f32 {
+        let axis=if z.abs()>=x.abs()&&z.abs()>=y.abs(){2}
+            else if y.abs()>=x.abs(){1}else{0};
+        match (op,axis) {
+            (CubeOp::Id,0)=>if x<0.0{1.0}else{0.0},
+            (CubeOp::Id,1)=>if y<0.0{3.0}else{2.0},
+            (CubeOp::Id,_)=>if z<0.0{5.0}else{4.0},
+            (CubeOp::Sc,0)=>if x<0.0{z}else{-0.0-z},
+            (CubeOp::Sc,1)=>x,
+            (CubeOp::Sc,_)=>if z<0.0{-0.0-x}else{x},
+            (CubeOp::Tc,1)=>if y<0.0{-0.0-z}else{z},
+            (CubeOp::Tc,_)=>-0.0-y,
+            (CubeOp::Ma,0)=>x*2.0,
+            (CubeOp::Ma,1)=>y*2.0,
+            (CubeOp::Ma,_)=>z*2.0,
+        }
+    }
+
+    #[test]
+    fn all_cube_faces_ties_zeros_and_special_values() {
+        let values=[-f32::INFINITY,-f32::MAX,-2.0,-1.0,-0.0,0.0,
+            f32::from_bits(1),1.0,2.0,f32::MAX,f32::INFINITY,
+            f32::from_bits(0x7fc12345),f32::from_bits(0xffc54321)];
+        for x in values {for y in values {for z in values {
+            for op in [CubeOp::Id,CubeOp::Sc,CubeOp::Tc,CubeOp::Ma] {
+                let actual=op.emit(&mut CpuCube,x,y,z);
+                let expected=reference(op,x,y,z);
+                if expected.is_nan(){assert!(actual.is_nan());}
+                else {assert_eq!(actual.to_bits(),expected.to_bits(),"{op:?}");}
+            }
+        }}}
+    }
 }

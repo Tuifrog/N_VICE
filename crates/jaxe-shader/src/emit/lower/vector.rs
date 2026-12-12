@@ -267,16 +267,8 @@ impl<'a> Lower<'a> {
             Operation::VLshlrevB64 | Operation::VLshrrevB64 | Operation::VAshrrevI64 => {
                 let n = s(self, 0)?;
                 let x = self.src64(inst, 1)?;
-                let i64t = self.s.m.int(64);
-                let k63 = self.s.m.i32(63);
-                let n = self.s.m.bin(c, Bin::And, n, k63);
-                let n = self.s.m.cast(c, Cast::ZExt, n, i64t);
-                let op = match opcode {
-                    Operation::VLshlrevB64 => Bin::Shl,
-                    Operation::VLshrrevB64 => Bin::LShr,
-                    _ => Bin::AShr,
-                };
-                let r = self.s.m.bin(c, op, x, n);
+                let op=WideShift::decode(opcode).expect("wide vector shift");
+                let r=op.emit(&mut Scalar32Dxil {module:&mut self.s.m,block:c},x,n);
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a 64-bit result");
                 };
@@ -286,62 +278,10 @@ impl<'a> Lower<'a> {
                 Ok(())
             }
             Operation::VCubeidF32 | Operation::VCubescF32 | Operation::VCubetcF32 | Operation::VCubemaF32 => {
-                // Cube-map face coordinates (AMD's ISA): the major axis is z
-                // when |z| >= |x| and |z| >= |y|, else y when |y| >= |x|,
-                // else x.
-                let (x, y, z) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let (ax, ay, az) = (self.unary(6, x), self.unary(6, y), self.unary(6, z));
-                let zx = self.s.m.cmp(c, pred::OGE, az, ax);
-                let zy = self.s.m.cmp(c, pred::OGE, az, ay);
-                let zmaj = self.s.m.bin(c, Bin::And, zx, zy);
-                let ymaj = self.s.m.cmp(c, pred::OGE, ay, ax);
-                let zero = self.s.m.f32(0);
-                let neg = |l: &mut Self, v: V| l.s.m.cmp(c, pred::OLT, v, zero);
-                let minus = |l: &mut Self, v: V| {
-                    let z = l.s.m.f32(0x8000_0000);
-                    l.s.m.bin(c, Bin::Sub, z, v)
-                };
-                let pick = |l: &mut Self, zv: V, yv: V, xv: V| {
-                    let t = l.s.m.select(c, ymaj, yv, xv);
-                    l.s.m.select(c, zmaj, zv, t)
-                };
-                let r = match opcode {
-                    Operation::VCubeidF32 => {
-                        let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
-                        let (nz, ny, nx) = (neg(self, z), neg(self, y), neg(self, x));
-                        let (f5, f4, f3, f2, f1, f0) = (
-                            k(self, 5.0),
-                            k(self, 4.0),
-                            k(self, 3.0),
-                            k(self, 2.0),
-                            k(self, 1.0),
-                            k(self, 0.0),
-                        );
-                        let zf = self.s.m.select(c, nz, f5, f4);
-                        let yf = self.s.m.select(c, ny, f3, f2);
-                        let xf = self.s.m.select(c, nx, f1, f0);
-                        pick(self, zf, yf, xf)
-                    }
-                    Operation::VCubescF32 => {
-                        let (nz, nx) = (neg(self, z), neg(self, x));
-                        let (mx, mz) = (minus(self, x), minus(self, z));
-                        let zf = self.s.m.select(c, nz, mx, x);
-                        let xf = self.s.m.select(c, nx, z, mz);
-                        pick(self, zf, x, xf)
-                    }
-                    Operation::VCubetcF32 => {
-                        let ny = neg(self, y);
-                        let (my, mz) = (minus(self, y), minus(self, z));
-                        let yf = self.s.m.select(c, ny, mz, z);
-                        pick(self, my, yf, my)
-                    }
-                    _ => {
-                        let t = pick(self, z, y, x);
-                        let two = self.s.m.f32(2.0f32.to_bits());
-                        self.s.m.bin(c, Bin::Mul, t, two)
-                    }
-                };
-                float(self, r)
+                let (x,y,z)=(f(self,0)?,f(self,1)?,f(self,2)?);
+                let op=CubeOp::decode(opcode).expect("cube recipe");
+                let r=op.emit(&mut Float32Dxil {lower:self,inst},x,y,z);
+                float(self,r)
             }
             Operation::VMovrelsB32 | Operation::VMovreldB32 | Operation::VMovrelsdB32 => {
                 // M0 indexes the source (movrels), the destination (movreld)

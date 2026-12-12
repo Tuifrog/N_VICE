@@ -196,25 +196,11 @@ impl<'a> Lower<'a> {
                 Operation::SLshlB64 | Operation::SLshrB64 | Operation::SAshrI64 => {
                     let (a, b) = (half(self, 0, 0)?, half(self, 0, 1)?);
                     let n = src32(self, 1)?;
-                    let i64t = self.s.m.int(64);
                     self.s.flags |= flags::INT64;
-                    let a = self.s.m.cast(c, Cast::ZExt, a, i64t);
-                    let b = self.s.m.cast(c, Cast::ZExt, b, i64t);
-                    let k32 = self.s.m.int_const(i64t, 32);
-                    let b = self.s.m.bin(c, Bin::Shl, b, k32);
-                    let x = self.s.m.bin(c, Bin::Or, a, b);
-                    let k63 = self.s.m.i32(63);
-                    let n = self.s.m.bin(c, Bin::And, n, k63);
-                    let n = self.s.m.cast(c, Cast::ZExt, n, i64t);
-                    let op = match opcode {
-                        Operation::SLshlB64 => Bin::Shl,
-                        Operation::SLshrB64 => Bin::LShr,
-                        _ => Bin::AShr,
-                    };
-                    let r = self.s.m.bin(c, op, x, n);
-                    let rl = self.s.m.cast(c, Cast::Trunc, r, self.s.t.i32);
-                    let rh = self.s.m.bin(c, Bin::LShr, r, k32);
-                    let rh = self.s.m.cast(c, Cast::Trunc, rh, self.s.t.i32);
+                    let x=self.join64(a,b);
+                    let op=WideShift::decode(opcode).expect("wide scalar shift");
+                    let r=op.emit(&mut Scalar32Dxil {module:&mut self.s.m,block:c},x,n);
+                    let (rl,rh)=self.split64(r);
                     self.set(lo, Val::I32(rl));
                     self.set(hi, Val::I32(rh));
                     let s = nonzero(self, rl, rh);
@@ -317,7 +303,7 @@ impl<'a> Lower<'a> {
             }
             Operation::SMulHiU32 | Operation::SMulHiI32 => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                (self.mul_hi(a, b, matches!(opcode, Operation::SAbsI32 | Operation::SAbsdiffI32 | Operation::SAddI32 | Operation::SAddkI32 | Operation::SAshrI32 | Operation::SBfeI32 | Operation::SCmovkI32 | Operation::SCmpEqI32 | Operation::SCmpGeI32 | Operation::SCmpGtI32 | Operation::SCmpLeI32 | Operation::SCmpLgI32 | Operation::SCmpLtI32 | Operation::SCmpkEqI32 | Operation::SCmpkGeI32 | Operation::SCmpkGtI32 | Operation::SCmpkLeI32 | Operation::SCmpkLgI32 | Operation::SCmpkLtI32 | Operation::SFlbitI32 | Operation::SMaxI32 | Operation::SMinI32 | Operation::SMovkI32 | Operation::SMulHiI32 | Operation::SMulI32 | Operation::SMulkI32 | Operation::SSubI32)), None)
+                (self.mul_hi(a,b,opcode==Operation::SMulHiI32),None)
             }
             Operation::SFlbitI32B32 | Operation::SFlbitI32 => {
                 // The first bit from the top (differing from the sign for
