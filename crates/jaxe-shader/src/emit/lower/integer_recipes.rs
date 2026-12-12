@@ -427,3 +427,36 @@ impl VectorCarry {
         Some(Self{add,reverse,incoming})
     }
 }
+
+
+/// Preserve the unwritten half of a destination, masking the new value
+/// before it is placed. The caller resolves SDWA and destination guards.
+fn merge_half_word<E:Scalar32Emitter>(e:&mut E,old:E::Word,x:E::Word,high:bool)->E::Word {
+    let low=e.word(0xffff);
+    let x=e.bin(Bin::And,x,low);
+    if high {
+        let k16=e.word(16);
+        let old=e.bin(Bin::And,old,low);
+        let x=e.bin(Bin::Shl,x,k16);
+        e.bin(Bin::Or,old,x)
+    } else {
+        let high_mask=e.word(0xffff0000);
+        let old=e.bin(Bin::And,old,high_mask);
+        e.bin(Bin::Or,old,x)
+    }
+}
+
+/// Scalar absolute value retains wrapping behavior for INT_MIN.
+fn abs_word<E:Scalar32Emitter>(e:&mut E,a:E::Word)->E::Word {
+    let zero=e.word(0);
+    let neg=e.cmp(pred::SLT,a,zero);
+    let n=e.bin(Bin::Sub,zero,a);
+    e.select(neg,n,a)
+}
+
+fn wide_equal<E:Scalar32Emitter>(e:&mut E,a0:E::Word,a1:E::Word,b0:E::Word,b1:E::Word,negate:bool)->E::Condition {
+    let lo=e.cmp(pred::EQ,a0,b0);
+    let hi=e.cmp(pred::EQ,a1,b1);
+    let equal=e.and_condition(lo,hi);
+    if negate {e.not_condition(equal)}else{equal}
+}

@@ -180,16 +180,7 @@ impl<'a> Lower<'a> {
                 let (lo, hi) = self.split64(r);
                 self.write(inst, Reg::V(reg), lo, guard);
                 self.write(inst, Reg::V(reg + 1), hi, guard);
-                if let Some(Operand::Scalar { code, .. }) = v.carry
-                    && let Some(w) = inst.write(Reg::S(code))
-                {
-                    self.lane_bits.insert(w, carry);
-                }
-                for &(_, w) in &inst.writes {
-                    self.vals
-                        .entry(w)
-                        .or_insert(Val::Missing("a lane mask read as data"));
-                }
+                self.record_vector_carry(inst,v.carry,carry);
                 Ok(())
             }
             Operation::VLshlrevB64 | Operation::VLshrrevB64 | Operation::VAshrrevI64 => {
@@ -301,16 +292,7 @@ impl<'a> Lower<'a> {
                 let qnan = self.s.m.f32(0x7FC0_0000);
                 let r = self.s.m.select(c, any_zero, qnan, r);
                 float(self, r)?;
-                if let Some(Operand::Scalar { code, .. }) = v.carry
-                    && let Some(w) = inst.write(Reg::S(code))
-                {
-                    self.lane_bits.insert(w, flag);
-                }
-                for &(_, w) in &inst.writes {
-                    self.vals
-                        .entry(w)
-                        .or_insert(Val::Missing("a lane mask read as data"));
-                }
+                self.record_vector_carry(inst,v.carry,flag);
                 Ok(())
             }
             Operation::VDivFmasF32 => {
@@ -411,15 +393,7 @@ impl<'a> Lower<'a> {
                     _ => self.s.m.i32(0),
                 };
                 let h = self.f16_narrow(r);
-                let (keep, h) = if opcode == Operation::VFmaMixhiF16 {
-                    let k16 = self.s.m.i32(16);
-                    (0xFFFF, self.s.m.bin(c, Bin::Shl, h, k16))
-                } else {
-                    (0xFFFF_0000, h)
-                };
-                let keep = self.s.m.i32(keep);
-                let old = self.s.m.bin(c, Bin::And, old, keep);
-                let x = self.s.m.bin(c, Bin::Or, old, h);
+                let x=merge_half_word(&mut Scalar32Dxil {module:&mut self.s.m,block:c},old,h,opcode==Operation::VFmaMixhiF16);
                 self.write(inst, Reg::V(reg), x, guard);
                 Ok(())
             }
@@ -428,9 +402,7 @@ impl<'a> Lower<'a> {
                 // (toward zero whatever MODE says)
                 let lo = self.f16_bits(a, true);
                 let hi = self.f16_bits(bb, true);
-                let sh = self.s.m.i32(16);
-                let hi = self.s.m.bin(c, Bin::Shl, hi, sh);
-                let r = self.s.m.bin(c, Bin::Or, lo, hi);
+                let r=pack_scalar16(&mut Scalar32Dxil {module:&mut self.s.m,block:c},false,false,lo,hi);
                 int(self, r)
             }
             Operation::VCvtF16F32 if v.opsel == 0 => {
@@ -552,16 +524,7 @@ impl<'a> Lower<'a> {
                 };
                 let (r,carry)=self.add_sub_carry(c,recipe.add,a,bb,cin);
                 int(self, r)?;
-                if let Some(Operand::Scalar { code, .. }) = v.carry
-                    && let Some(w) = inst.write(Reg::S(code))
-                {
-                    self.lane_bits.insert(w, carry);
-                }
-                for &(_, w) in &inst.writes {
-                    self.vals
-                        .entry(w)
-                        .or_insert(Val::Missing("a lane mask read as data"));
-                }
+                self.record_vector_carry(inst,v.carry,carry);
                 Ok(())
             }
             Operation::VReadlaneB32 => {
@@ -730,6 +693,18 @@ impl<'a> Lower<'a> {
                 let r = self.integer(inst, name)?;
                 int(self, r)
             }
+        }
+    }
+
+    /// Publish a produced lane predicate without replacing already emitted
+    /// VGPR values or pretending that a lane mask is ordinary scalar data.
+    fn record_vector_carry(&mut self,inst:&Inst,dst:Option<Operand>,flag:V) {
+        if let Some(Operand::Scalar {code,..})=dst
+            && let Some(w)=inst.write(Reg::S(code)) {
+            self.lane_bits.insert(w,flag);
+        }
+        for &(_,w) in &inst.writes {
+            self.vals.entry(w).or_insert(Val::Missing("a lane mask read as data"));
         }
     }
 

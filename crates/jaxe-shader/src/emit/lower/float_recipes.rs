@@ -745,3 +745,63 @@ impl IntFloatConversion {
         }
     }
 }
+
+
+/// Exact half-to-normalized-integer arithmetic, with nearest-even rounding
+/// before sign application. All intermediate shifts remain in 0..=24.
+fn norm16_word<E:Scalar32Emitter>(e:&mut E,h:E::Word,signed:bool)->E::Word {
+        let scale = if signed { 0x7FFF } else { 0xFFFF };
+        let (k0, k1, k10) = (e.word(0), e.word(1), e.word(10));
+        let mag_mask = e.word(0x7FFF);
+        let mag = e.bin(Bin::And, h, mag_mask);
+        let k15 = e.word(15);
+        let neg = e.bin(Bin::LShr, h, k15);
+        let neg = e.cmp(pred::NE, neg, k0);
+        // |x| < 1: x = m * 2^-s with m < 2^11 and 11 <= s <= 24.
+        let exp = e.bin(Bin::LShr, mag, k10);
+        let man_mask = e.word(0x3FF);
+        let man = e.bin(Bin::And, mag, man_mask);
+        let implicit = e.word(0x400);
+        let normal = e.bin(Bin::Or, man, implicit);
+        let sub = e.cmp(pred::EQ, exp, k0);
+        let m = e.select(sub, man, normal);
+        let k25 = e.word(25);
+        let s_norm = e.bin(Bin::Sub, k25, exp);
+        let k24 = e.word(24);
+        let sh = e.select(sub, k24, s_norm);
+        // Values outside the small-magnitude branch may have a wrapped
+        // exponent difference. Keep every emitted shift defined before
+        // selecting the saturated/NaN result.
+        let too_large=e.cmp(pred::IUGT,sh,k24);
+        let sh=e.select(too_large,k24,sh);
+        let ks = e.word(scale);
+        let p = e.bin(Bin::Mul, m, ks);
+        let q = e.bin(Bin::LShr, p, sh);
+        let one_s = e.bin(Bin::Shl, k1, sh);
+        let low_mask = e.bin(Bin::Sub, one_s, k1);
+        let rem = e.bin(Bin::And, p, low_mask);
+        let half = e.bin(Bin::LShr, one_s, k1);
+        let above = e.cmp(pred::IUGT, rem, half);
+        let tie = e.cmp(pred::EQ, rem, half);
+        let odd = e.bin(Bin::And, q, k1);
+        let odd = e.cmp(pred::NE, odd, k0);
+        let tie_up = e.and_condition(tie,odd);
+        let up=e.or_condition(above,tie_up);
+        let r = e.select(up, k1, k0);
+        let r = e.bin(Bin::Add, q, r);
+        // |x| >= 1 (and infinity) saturates; NaN gives 0.
+        let one_h = e.word(0x3C00);
+        let big = e.cmp(pred::IUGE, mag, one_h);
+        let r = e.select(big, ks, r);
+        let inf = e.word(0x7C00);
+        let nan = e.cmp(pred::IUGT, mag, inf);
+        let r = e.select(nan, k0, r);
+        let r = if signed {
+            let n = e.bin(Bin::Sub, k0, r);
+            e.select(neg, n, r)
+        } else {
+            e.select(neg, k0, r)
+        };
+        let m16 = e.word(0xFFFF);
+        e.bin(Bin::And, r, m16)
+}

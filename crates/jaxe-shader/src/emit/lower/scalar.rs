@@ -81,20 +81,9 @@ impl<'a> Lower<'a> {
         }
         if let Some(Comparison { source: CompareSource::Scalar, ty: CompareType::U64, relation }) = opcode.comparison() {
             // eq and lg only: both dwords.
-            let mut r = None;
-            for h in 0..2 {
-                let (a, b) = (half(self, 0, h)?, half(self, 1, h)?);
-                let e = self.s.m.cmp(c, pred::EQ, a, b);
-                r = Some(match r {
-                    Some(x) => self.s.m.bin(c, Bin::And, x, e),
-                    None => e,
-                });
-            }
-            let mut r = r.expect("two dwords");
-            if relation == Relation::Lg {
-                let t = self.s.m.bool(true);
-                r = self.s.m.bin(c, Bin::Xor, r, t);
-            }
+            let (a0,b0)=(half(self,0,0)?,half(self,1,0)?);
+            let (a1,b1)=(half(self,0,1)?,half(self,1,1)?);
+            let r=wide_equal(&mut Scalar32Dxil {module:&mut self.s.m,block:c},a0,a1,b0,b1,relation==Relation::Lg);
             self.set(scc, Val::Bit(r));
             return Ok(());
         }
@@ -318,10 +307,7 @@ impl<'a> Lower<'a> {
             }
             Operation::SAbsI32 => {
                 let a = src32(self, 0)?;
-                let z = self.s.m.i32(0);
-                let neg = self.s.m.cmp(c, pred::SLT, a, z);
-                let n = self.s.m.bin(c, Bin::Sub, z, a);
-                (self.s.m.select(c, neg, n, a), None)
+                (abs_word(&mut Scalar32Dxil {module:&mut self.s.m,block:c},a),None)
             }
             Operation::SBitset0B32 | Operation::SBitset1B32 => {
                 // Sets (clears) bit src[4:0] of the destination it reads.
@@ -1105,6 +1091,45 @@ mod nte2_scalar_production_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn norm16_matches_exact_reference_for_every_half_encoding() {
+        for h in 0..=65535u32 {
+            let negative=h&0x8000!=0;
+            let exp=(h>>10)&31;
+            let mant=h&1023;
+            let magnitude=if exp==0 {f64::from(mant)*2f64.powi(-24)}
+                else if exp==31 {if mant==0 {f64::INFINITY}else{f64::NAN}}
+                else {f64::from(1024+mant)*2f64.powi(exp as i32-25)};
+            for signed in [false,true] {
+                let scale=if signed {32767.0}else{65535.0};
+                let expected=if magnitude.is_nan()||(!signed&&negative) {0}
+                    else {
+                        let value=(magnitude.min(1.0)*scale).round_ties_even() as i32;
+                        (if negative {-value}else{value}) as u32&65535
+                    };
+                assert_eq!(norm16_word(&mut Cpu,h,signed),expected,"half {h:#x} signed {signed}");
+            }
+        }
+    }
+
+    #[test]
+    fn half_merge_and_wide_equality_preserve_unwritten_data() {
+        let mut seed=0x123456789abcdef0u64;
+        for _ in 0..4096 {
+            seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let a=seed as u32;let b=(seed>>32)as u32;
+            assert_eq!(merge_half_word(&mut Cpu,a,b,false),(a&0xffff0000)|(b&0xffff));
+            assert_eq!(merge_half_word(&mut Cpu,a,b,true),(a&0xffff)|(b<<16));
+            assert_eq!(abs_word(&mut Cpu,a),(a as i32).wrapping_abs()as u32);
+            for (x,y) in [(a,b),(a^1,b),(a,b^1),(a^1,b^1)] {
+                let eq=x==a&&y==b;
+                assert_eq!(wide_equal(&mut Cpu,a,b,x,y,false),eq);
+                assert_eq!(wide_equal(&mut Cpu,a,b,x,y,true),!eq);
+            }
+        }
+        assert_eq!(abs_word(&mut Cpu,0x80000000),0x80000000);
     }
 
     #[test]
