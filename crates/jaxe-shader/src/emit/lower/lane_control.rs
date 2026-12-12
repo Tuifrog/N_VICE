@@ -739,16 +739,10 @@ impl<'a> Lower<'a> {
 // existing lane numbering and wave exchange policy; mask every shift so
 // neither word can generate an out-of-range LLVM shift.
 fn lane_mask_word<E:Scalar32Emitter>(e:&mut E,lane:E::Word,lo:E::Word,hi:Option<E::Word>)->E::Condition {
-    let k31=e.word(31);
     let word=if let Some(hi)=hi {
         let k32=e.word(32);
         let low=e.cmp(pred::IULT,lane,k32);
         e.select(low,lo,hi)
     } else {lo};
-    let shift=e.bin(Bin::And,lane,k31);
-    let t=e.bin(Bin::LShr,word,shift);
-    let one=e.word(1);
-    let bit=e.bin(Bin::And,t,one);
-    let zero=e.word(0);
-    e.cmp(pred::NE,bit,zero)
+    word_bit(e,word,lane,true)
 }

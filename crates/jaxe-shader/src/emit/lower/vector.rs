@@ -348,10 +348,8 @@ impl<'a> Lower<'a> {
             Operation::VFfbhU32 | Operation::VFfbhI32 => {
                 // Counted from the top bit, -1 when none (DXIL's too).
                 let a = s(self, 0)?;
-                let op = if opcode == Operation::VFfbhU32 { 33 } else { 34 };
-                let r = self
-                    .s
-                    .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, op, &[a]);
+                let op=if opcode==Operation::VFfbhU32 {BitIntrinsic::FirstHighUnsigned}else{BitIntrinsic::FirstHighSigned};
+                let r=op.emit(self,a);
                 int(self, r)
             }
             Operation::VMovB32 => {

@@ -322,3 +322,65 @@ impl HalfIntOp {
         }
     }
 }
+
+
+/// Typed native bit operations. A single production entry point fixes the
+/// DXIL intrinsic family and opcode for both scalar and vector users.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum BitIntrinsic { Reverse, Count, FirstLow, FirstHighUnsigned, FirstHighSigned }
+impl BitIntrinsic {
+    fn dxil(self)->(&'static str,u32) {
+        match self {
+            Self::Reverse=>("unary.i32",30),
+            Self::Count=>("unaryBits.i32",31),
+            Self::FirstLow=>("unaryBits.i32",32),
+            Self::FirstHighUnsigned=>("unaryBits.i32",33),
+            Self::FirstHighSigned=>("unaryBits.i32",34),
+        }
+    }
+    fn emit(self,l:&mut Lower<'_>,value:V)->V {
+        let (intrinsic,opcode)=self.dxil();
+        l.s.op(l.cur,intrinsic,Attr::ReadNone,l.s.t.i32,opcode,&[value])
+    }
+}
+
+/// Read a single word bit, with a count masked to the word width. The
+/// caller selects the high word of a pair according to guest lane policy.
+fn word_bit<E:Scalar32Emitter>(e:&mut E,word:E::Word,index:E::Word,set:bool)->E::Condition {
+    let k31=e.word(31);let one=e.word(1);
+    let shift=e.bin(Bin::And,index,k31);
+    let shifted=e.bin(Bin::LShr,word,shift);
+    let bit=e.bin(Bin::And,shifted,one);
+    let want=e.word(u32::from(set));
+    e.cmp(pred::EQ,bit,want)
+}
+
+fn update_word_bit<E:Scalar32Emitter>(e:&mut E,word:E::Word,index:E::Word,set:bool)->E::Word {
+    let k31=e.word(31);let one=e.word(1);
+    let shift=e.bin(Bin::And,index,k31);
+    let bit=e.bin(Bin::Shl,one,shift);
+    if set {e.bin(Bin::Or,word,bit)}
+    else {
+        let ones=e.word(u32::MAX);
+        let mask=e.bin(Bin::Xor,bit,ones);
+        e.bin(Bin::And,word,mask)
+    }
+}
+
+/// Saturating prefix of active bits for low/high MBCNT. The lane layout
+/// validation remains in the caller; this function only computes the mask.
+fn lane_prefix_word<E:Scalar32Emitter>(e:&mut E,lane:E::Word,high:bool)->E::Word {
+    let k32=e.word(32);
+    let below=if high {
+        let zero=e.word(0);
+        let t=e.bin(Bin::Sub,lane,k32);
+        let low=e.cmp(pred::IULT,lane,k32);
+        e.select(low,zero,t)
+    }else{lane};
+    let one=e.word(1);let ones=e.word(u32::MAX);let k31=e.word(31);
+    let shift=e.bin(Bin::And,below,k31);
+    let mask=e.bin(Bin::Shl,one,shift);
+    let mask=e.bin(Bin::Sub,mask,one);
+    let full=e.cmp(pred::IUGE,below,k32);
+    e.select(full,ones,mask)
+}

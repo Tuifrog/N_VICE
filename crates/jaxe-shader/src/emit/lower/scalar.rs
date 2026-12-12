@@ -64,8 +64,7 @@ impl<'a> Lower<'a> {
         if let Some((wide, set)) = opcode.bit_test() {
             // SCC is whether bit src1 (mod 32, or mod 64 for the 64-bit form)
             // of src0 is clear (bitcmp0) or set (bitcmp1).
-            let (bit, k31) = (src32(self, 1)?, self.s.m.i32(31));
-            let idx = self.s.m.bin(c, Bin::And, bit, k31);
+            let bit=src32(self,1)?;
             let word = if wide {
                 let (a, b) = (half(self, 0, 0)?, half(self, 0, 1)?);
                 let k32 = self.s.m.i32(32);
@@ -76,11 +75,7 @@ impl<'a> Lower<'a> {
             } else {
                 src32(self, 0)?
             };
-            let shifted = self.s.m.bin(c, Bin::LShr, word, idx);
-            let one = self.s.m.i32(1);
-            let tested = self.s.m.bin(c, Bin::And, shifted, one);
-            let want = self.s.m.i32(u32::from(set));
-            let r = self.s.m.cmp(c, pred::EQ, tested, want);
+            let r=word_bit(&mut Scalar32Dxil {module:&mut self.s.m,block:c},word,bit,set);
             self.set(scc, Val::Bit(r));
             return Ok(());
         }
@@ -134,13 +129,8 @@ impl<'a> Lower<'a> {
             return match opcode {
                 Operation::SBcnt0I32B64 | Operation::SBcnt1I32B64 => {
                     let (a, b) = (half(self, 0, 0)?, half(self, 0, 1)?);
-                    let i32t = self.s.t.i32;
-                    let na = self
-                        .s
-                        .op(c, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[a]);
-                    let nb = self
-                        .s
-                        .op(c, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[b]);
+                    let na=BitIntrinsic::Count.emit(self,a);
+                    let nb=BitIntrinsic::Count.emit(self,b);
                     let ones = self.s.m.bin(c, Bin::Add, na, nb);
                     let r = if opcode == Operation::SBcnt0I32B64 {
                         let width = self.s.m.i32(64);
@@ -157,13 +147,8 @@ impl<'a> Lower<'a> {
                 Operation::SFf1I32B64 => {
                     // The lowest set bit; -1 for none (as DXIL's first bit low).
                     let (a, b) = (half(self, 0, 0)?, half(self, 0, 1)?);
-                    let i32t = self.s.t.i32;
-                    let fa = self
-                        .s
-                        .op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[a]);
-                    let fb = self
-                        .s
-                        .op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[b]);
+                    let fa=BitIntrinsic::FirstLow.emit(self,a);
+                    let fb=BitIntrinsic::FirstLow.emit(self,b);
                     let (z, k32) = (self.s.m.i32(0), self.s.m.i32(32));
                     let fb32 = self.s.m.bin(c, Bin::Add, fb, k32);
                     let none = self.s.m.cmp(c, pred::EQ, b, z);
@@ -232,9 +217,8 @@ impl<'a> Lower<'a> {
                 }
                 Operation::SBrevB64 => {
                     let (a, b) = (half(self, 0, 0)?, half(self, 0, 1)?);
-                    let i32t = self.s.t.i32;
-                    let low = self.s.op(c, "unary.i32", Attr::ReadNone, i32t, 30, &[b]);
-                    let high = self.s.op(c, "unary.i32", Attr::ReadNone, i32t, 30, &[a]);
+                    let low=BitIntrinsic::Reverse.emit(self,b);
+                    let high=BitIntrinsic::Reverse.emit(self,a);
                     self.set(lo, Val::I32(low));
                     self.set(hi, Val::I32(high));
                     Ok(())
@@ -290,9 +274,7 @@ impl<'a> Lower<'a> {
             }
             Operation::SBrevB32 => {
                 let a = src32(self, 0)?;
-                let r = self
-                    .s
-                    .op(c, "unary.i32", Attr::ReadNone, self.s.t.i32, 30, &[a]);
+                let r=BitIntrinsic::Reverse.emit(self,a);
                 (r, None)
             }
             Operation::SAddcU32 | Operation::SSubbU32 => {
@@ -309,27 +291,21 @@ impl<'a> Lower<'a> {
                 // The first bit from the top (differing from the sign for
                 // the signed form), -1 for none: DXIL's first-bit-high.
                 let a = src32(self, 0)?;
-                let op = if opcode == Operation::SFlbitI32B32 { 33 } else { 34 };
-                let r = self
-                    .s
-                    .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, op, &[a]);
+                let op=if opcode==Operation::SFlbitI32B32 {BitIntrinsic::FirstHighUnsigned}else{BitIntrinsic::FirstHighSigned};
+                let r=op.emit(self,a);
                 (r, None)
             }
             Operation::SBcnt0I32B32 => {
                 let a = src32(self, 0)?;
-                let ones = self
-                    .s
-                    .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, 31, &[a]);
+                let ones=BitIntrinsic::Count.emit(self,a);
                 let width = self.s.m.i32(32);
                 (self.s.m.bin(c, Bin::Sub, width, ones), None)
             }
             Operation::SFf1I32B32 | Operation::SBcnt1I32B32 => {
                 // First set bit (-1 for zero, as DXIL's), or the bit count.
                 let a = src32(self, 0)?;
-                let op = if opcode == Operation::SFf1I32B32 { 32 } else { 31 };
-                let r = self
-                    .s
-                    .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, op, &[a]);
+                let op=if opcode==Operation::SFf1I32B32 {BitIntrinsic::FirstLow}else{BitIntrinsic::Count};
+                let r=op.emit(self,a);
                 (r, None)
             }
             Operation::SBfeU32 | Operation::SBfeI32 => {
@@ -351,16 +327,8 @@ impl<'a> Lower<'a> {
                 // Sets (clears) bit src[4:0] of the destination it reads.
                 let old = self.operand(inst, dst.as_ref().ok_or("a missing operand")?)?;
                 let a = src32(self, 0)?;
-                let (k31, one) = (self.s.m.i32(31), self.s.m.i32(1));
-                let a = self.s.m.bin(c, Bin::And, a, k31);
-                let bit = self.s.m.bin(c, Bin::Shl, one, a);
-                if opcode == Operation::SBitset1B32 {
-                    (self.s.m.bin(c, Bin::Or, old, bit), None)
-                } else {
-                    let ones = self.s.m.i32(u32::MAX);
-                    let nb = self.s.m.bin(c, Bin::Xor, bit, ones);
-                    (self.s.m.bin(c, Bin::And, old, nb), None)
-                }
+                let r=update_word_bit(&mut Scalar32Dxil {module:&mut self.s.m,block:c},old,a,opcode==Operation::SBitset1B32);
+                (r,None)
             }
             Operation::SBfmB32 => {
                 let (a,b)=(src32(self,0)?,src32(self,1)?);
@@ -954,6 +922,62 @@ mod nte2_scalar_production_tests {
             assert_eq!(div_scale_flags(&mut Cpu,zero,zero,0x3f800000),(false,false,false,true));
             assert_eq!(div_scale_flags(&mut Cpu,zero,0x3f800000,zero),(false,false,false,true));
         }
+    }
+
+    #[test]
+    fn half_integer_recipes_cover_every_word_and_wrapping_shift() {
+        let mut seed=0x6a09e667u32;
+        for a in 0..=65535u32 {
+            seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let b=seed&65535;let c=seed>>16;
+            let (sa,sb)=(a as i16,b as i16);
+            for (opcode,want) in [
+                (Operation::VAddNcU16,a.wrapping_add(b)),
+                (Operation::VPkAddI16,sa.wrapping_add(sb) as u16 as u32),
+                (Operation::VSubNcU16,a.wrapping_sub(b)),
+                (Operation::VPkSubI16,sa.wrapping_sub(sb) as u16 as u32),
+                (Operation::VMulLoU16,a.wrapping_mul(b)),
+                (Operation::VPkMadI16,sa.wrapping_mul(sb).wrapping_add(c as i16) as u16 as u32),
+                (Operation::VPkMadU16,a.wrapping_mul(b).wrapping_add(c)),
+                (Operation::VLshlrevB16,b.wrapping_shl(a&15)),
+                (Operation::VLshrrevB16,b>>(a&15)),
+                (Operation::VAshrrevI16,(sb>>(a&15)) as u16 as u32),
+                (Operation::VMinI16,sa.min(sb) as u16 as u32),
+                (Operation::VMaxI16,sa.max(sb) as u16 as u32),
+                (Operation::VMinU16,a.min(b)),
+                (Operation::VMaxU16,a.max(b)),
+            ] {
+                let (op,n)=HalfIntOp::decode(opcode).unwrap();
+                let result=op.emit(&mut Cpu,a,b,(n==3).then_some(c));
+                assert_eq!(result&65535,want&65535,"{opcode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn bit_recipes_match_native_masks_for_all_counts() {
+        for index in (0..=255u32).chain([0x80000000,u32::MAX]) {
+            for word in [0,1,0x80000000,0x12345678,u32::MAX] {
+                let bit=1u32<<(index&31);
+                for set in [false,true] {
+                    assert_eq!(word_bit(&mut Cpu,word,index,set),(word&bit!=0)==set);
+                    assert_eq!(update_word_bit(&mut Cpu,word,index,set),
+                        if set {word|bit}else{word&!bit});
+                }
+            }
+            for high in [false,true] {
+                let count=if high {index.saturating_sub(32)}else{index};
+                let want=if count>=32 {u32::MAX}else{(1u32<<count)-1};
+                assert_eq!(lane_prefix_word(&mut Cpu,index,high),want);
+            }
+        }
+        for (op,expected) in [
+            (BitIntrinsic::Reverse,("unary.i32",30)),
+            (BitIntrinsic::Count,("unaryBits.i32",31)),
+            (BitIntrinsic::FirstLow,("unaryBits.i32",32)),
+            (BitIntrinsic::FirstHighUnsigned,("unaryBits.i32",33)),
+            (BitIntrinsic::FirstHighSigned,("unaryBits.i32",34)),
+        ] {assert_eq!(op.dxil(),expected);}
     }
 
     #[test]

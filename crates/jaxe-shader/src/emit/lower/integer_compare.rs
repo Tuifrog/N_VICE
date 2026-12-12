@@ -35,14 +35,11 @@ impl<'a> Lower<'a> {
             }
             Operation::VBfrevB32 => {
                 let a = s(self, 0)?;
-                self.s
-                    .op(c, "unary.i32", Attr::ReadNone, self.s.t.i32, 30, &[a])
+                BitIntrinsic::Reverse.emit(self,a)
             }
             Operation::VBcntU32B32 => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
-                let n = self
-                    .s
-                    .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, 31, &[a]);
+                let n=BitIntrinsic::Count.emit(self,a);
                 self.s.m.bin(c, Bin::Add, n, b)
             }
             Operation::VPermB32 => {
@@ -83,8 +80,7 @@ impl<'a> Lower<'a> {
             Operation::VFfblB32 => {
                 // -1 for zero, as DXIL's first-bit-low.
                 let a = s(self, 0)?;
-                self.s
-                    .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, 32, &[a])
+                BitIntrinsic::FirstLow.emit(self,a)
             }
             Operation::VMbcntLoU32B32 | Operation::VMbcntHiU32B32 => {
                 // Bits of the mask's low (high) half below this lane, plus src1:
@@ -114,25 +110,9 @@ impl<'a> Lower<'a> {
                     self.cross_lane(false)?;
                 }
                 let lane = self.console_lane();
-                let below = if opcode == Operation::VMbcntLoU32B32 {
-                    lane
-                } else {
-                    let (k32, z) = (k(self, 32), k(self, 0));
-                    let t = self.s.m.bin(c, Bin::Sub, lane, k32);
-                    let low = self.s.m.cmp(c, pred::IULT, lane, k32);
-                    self.s.m.select(c, low, z, t)
-                };
-                // (1 << below) - 1, all ones from 32 on.
-                let (one, k32, ones) = (k(self, 1), k(self, 32), k(self, u32::MAX));
-                let sh = m31(self, below);
-                let m = self.s.m.bin(c, Bin::Shl, one, sh);
-                let m = self.s.m.bin(c, Bin::Sub, m, one);
-                let full = self.s.m.cmp(c, pred::IUGE, below, k32);
-                let m = self.s.m.select(c, full, ones, m);
-                let x = self.s.m.bin(c, Bin::And, a, m);
-                let n = self
-                    .s
-                    .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, 31, &[x]);
+                let mask=lane_prefix_word(&mut Scalar32Dxil {module:&mut self.s.m,block:c},lane,opcode==Operation::VMbcntHiU32B32);
+                let x=self.s.m.bin(c,Bin::And,a,mask);
+                let n=BitIntrinsic::Count.emit(self,x);
                 self.s.m.bin(c, Bin::Add, n, b)
             }
             _ => return Err(name),
