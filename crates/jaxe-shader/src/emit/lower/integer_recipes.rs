@@ -61,7 +61,29 @@ impl IntegerRecipe {
                 e.bin(Bin::Or,x,y)
             }
             Align(byte)=>{
-                let sh=if byte {let k=e.word(3);let n=e.bin(Bin::And,third(),k);e.bin(Bin::Shl,n,k)}else{m31(e,third())};
+                if byte {
+                    let n=m31(e,third());
+                    let three=e.word(3);
+                    let low=e.bin(Bin::And,n,three);
+                    let sh=e.bin(Bin::Shl,low,three);
+                    let k32=e.word(32);
+                    let left=e.bin(Bin::Sub,k32,sh);
+                    let left=m31(e,left);
+                    let lo=e.bin(Bin::LShr,b,sh);
+                    let hi=e.bin(Bin::Shl,a,left);
+                    let zero=e.word(0);
+                    let aligned=e.cmp(pred::EQ,sh,zero);
+                    let hi=e.select(aligned,zero,hi);
+                    let joined=e.bin(Bin::Or,lo,hi);
+                    let upper=e.bin(Bin::LShr,a,sh);
+                    let four=e.word(4);
+                    let eight=e.word(8);
+                    let second=e.cmp(pred::IUGE,n,four);
+                    let past=e.cmp(pred::IUGE,n,eight);
+                    let r=e.select(second,upper,joined);
+                    return e.select(past,zero,r);
+                }
+                let sh=m31(e,third());
                 let k32=e.word(32);let lo=e.bin(Bin::LShr,b,sh);
                 let left=e.bin(Bin::Sub,k32,sh);let left=m31(e,left);
                 let hi=e.bin(Bin::Shl,a,left);let zero=e.word(0);
@@ -798,7 +820,7 @@ impl PackedDot {
         let (bits,signed)=match op {
             Operation::VDot2I32I16=>(16,true),
             Operation::VDot2U32U16=>(16,false),
-            Operation::VDot4I32I8=>(8,true),
+            Operation::VDot4I32I8|Operation::VDot4cI32I8=>(8,true),
             Operation::VDot4U32U8=>(8,false),
             Operation::VDot8U32U4=>(4,false),
             _=>return None,
@@ -814,5 +836,39 @@ impl PackedDot {
             result=e.bin(Bin::Add,result,product);
         }
         result
+    }
+}
+
+
+impl<'a> Lower<'a> {
+    /// Saturate only after the entire dot product is accumulated.
+    /// A signed 2x16 dot can exceed i32 before a negative accumulator
+    /// cancels it, so intermediate 32-bit saturation is incorrect.
+    fn packed_dot_saturated(&mut self,recipe:PackedDot,a:V,b:V,acc:V)->V {
+        let c=self.cur;
+        let ty=self.s.m.int(64);
+        let extend=if recipe.signed {Cast::SExt}else{Cast::ZExt};
+        let mut sum=self.s.m.cast(c,extend,acc,ty);
+        for i in 0..32/recipe.bits {
+            let (x,y)={
+                let mut e=Scalar32Dxil{module:&mut self.s.m,block:c};
+                (packed_component(&mut e,a,i,recipe.bits,recipe.signed),
+                 packed_component(&mut e,b,i,recipe.bits,recipe.signed))
+            };
+            let x=self.s.m.cast(c,extend,x,ty);
+            let y=self.s.m.cast(c,extend,y,ty);
+            let product=self.s.m.bin(c,Bin::Mul,x,y);
+            sum=self.s.m.bin(c,Bin::Add,sum,product);
+        }
+        let max=self.s.m.int_const(ty,if recipe.signed {i64::from(i32::MAX)}else{i64::from(u32::MAX)});
+        let above=self.s.m.cmp(c,if recipe.signed{pred::SGT}else{pred::IUGT},sum,max);
+        let mut sum=self.s.m.select(c,above,max,sum);
+        if recipe.signed {
+            let min=self.s.m.int_const(ty,i64::from(i32::MIN));
+            let below=self.s.m.cmp(c,pred::SLT,sum,min);
+            sum=self.s.m.select(c,below,min,sum);
+        }
+        self.s.flags|=flags::INT64;
+        self.s.m.cast(c,Cast::Trunc,sum,self.s.t.i32)
     }
 }

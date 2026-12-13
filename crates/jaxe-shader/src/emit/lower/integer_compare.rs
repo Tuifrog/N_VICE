@@ -28,14 +28,20 @@ impl<'a> Lower<'a> {
         }
         if let Some(recipe)=PackedDot::decode(opcode) {
             let Fields::Valu(v)=&inst.fields else {unreachable!()};
-            // Only the default packed selection, without negation or
-            // CLAMP. Keep other forms explicitly unsupported.
-            if v.clamp||v.omod!=0||v.opsel!=0||v.opsel_hi!=7||v.abs!=0||v.neg!=0||v.neg_hi!=0
+            let implicit=opcode==Operation::VDot4cI32I8;
+            let expected_hi=if implicit {0}else{7};
+            if v.omod!=0||v.opsel!=0||v.opsel_hi!=expected_hi||v.abs!=0||v.neg!=0||v.neg_hi!=0
                 ||v.sdwa.is_some()||v.dpp.is_some() {
                 return Err("modifiers on a packed integer dot product");
             }
-            let (a,b,d)=(s(self,0)?,s(self,1)?,s(self,2)?);
-            return Ok(recipe.emit(&mut Scalar32Dxil{module:&mut self.s.m,block:c},a,b,d));
+            let (a,b)=(s(self,0)?,s(self,1)?);
+            let d=if implicit {
+                let Some(Operand::Vector{reg,..})=v.dst else{return Err("a dot accumulator");};
+                self.i32_of(inst.read(Reg::V(reg)).ok_or("an unread dot accumulator")?)?
+            }else{s(self,2)?};
+            return Ok(if v.clamp {
+                self.packed_dot_saturated(recipe,a,b,d)
+            }else{recipe.emit(&mut Scalar32Dxil{module:&mut self.s.m,block:c},a,b,d)});
         }
         let k = |l: &mut Self, x: u32| l.s.m.i32(x);
         let m31 = |l: &mut Self, x: V| {

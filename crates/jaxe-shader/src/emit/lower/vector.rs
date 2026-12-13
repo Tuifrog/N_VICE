@@ -161,7 +161,42 @@ impl<'a> Lower<'a> {
         if let Some(conversion)=IntFloatConversion::decode(opcode) {
             return conversion.emit(self,inst,guard);
         }
+        if PackedDot::decode(opcode).is_some() {
+            let result=self.integer(inst,name)?;
+            // Integer CLAMP was already applied by the dot recipe.
+            let Some(Operand::Vector{reg,..})=v.dst else{return Err("a dot destination");};
+            self.write(inst,Reg::V(reg),result,guard);
+            return Ok(());
+        }
         match opcode {
+            Operation::VDot2F32F16|Operation::VDot2cF32F16=>{
+                let implicit=opcode==Operation::VDot2cF32F16;
+                if v.abs!=0||v.neg!=0||v.neg_hi!=0||v.opsel!=0
+                    ||v.opsel_hi!=if implicit{0}else{7}
+                    ||v.sdwa.is_some()||v.dpp.is_some()||v.omod!=0 {
+                    return Err("modifiers on a packed floating dot product");
+                }
+                let mut halves=[[None;2];2];
+                for k in 0..2 {
+                    let op=v.src.get(k).ok_or("a floating dot source")?;
+                    let bits=self.f16_operand(inst,op)?;
+                    for h in 0..2 {
+                        let x=packed_component(&mut Scalar32Dxil{module:&mut self.s.m,block:c},bits,h as u32,16,false);
+                        halves[k][h]=Some(self.s.op(c,"legacyF16ToF32",Attr::ReadNone,self.s.t.f32,131,&[x]));
+                    }
+                }
+                let acc=if implicit {
+                    let Some(Operand::Vector{reg,..})=v.dst else{return Err("a floating dot accumulator");};
+                    let old=self.i32_of(inst.read(Reg::V(reg)).ok_or("an unread floating dot accumulator")?)?;
+                    self.as_float(old)
+                }else{f(self,2)?};
+                // Half products fit exactly in f32. This fixes the
+                // accumulation order; hardware-specific fused rounding
+                // still needs a differential test.
+                let inner=self.fmad(halves[0][0].unwrap(),halves[1][0].unwrap(),acc);
+                let result=self.fmad(halves[0][1].unwrap(),halves[1][1].unwrap(),inner);
+                float(self,result)
+            }
             Operation::VMadU64U32 | Operation::VMadI64I32 => {
                 // a * b + c, c and the result 64 bits wide; the carry out
                 // of the sum is this lane's bit of the mask it names.

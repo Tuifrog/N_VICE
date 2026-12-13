@@ -946,7 +946,7 @@ mod nte2_scalar_production_tests {
                 (Operation::VMadI32I24,signed.wrapping_add(d)),
                 (Operation::VBfiB32,(a&b)|(!a&d)),
                 (Operation::VAlignbitB32,(concat>>(d&31))as u32),
-                (Operation::VAlignbyteB32,(concat>>((d&3)*8))as u32),
+                (Operation::VAlignbyteB32,concat.checked_shr((d&31)*8).unwrap_or(0)as u32),
                 (Operation::VBfmB32,((1u32<<(a&31))-1).wrapping_shl(b)),
                 (Operation::SBfmB32,((1u32<<(a&31))-1).wrapping_shl(b)),
                 (Operation::VMin3U32,u[0]),(Operation::VMax3U32,u[2]),(Operation::VMed3U32,u[1]),
@@ -1596,6 +1596,17 @@ mod nte2_scalar_production_tests {
             assert_eq!(narrow_f32_directed(&mut Cpu,x,true),up);
             assert_eq!(narrow_f32_directed(&mut Cpu,x,false),down);
         }
+    }
+
+    #[test]
+    fn byte_align_all_guest_offsets() {
+        let (recipe,_)=IntegerRecipe::decode(Operation::VAlignbyteB32).unwrap();
+        for a in [0,1,0x01234567,u32::MAX] {for b in [0,1,0x89abcdef,u32::MAX] {
+            for n in 0..=255u32 {
+                let concat=(u64::from(a)<<32)|u64::from(b);
+                assert_eq!(recipe.emit(&mut Cpu,a,b,Some(n)),concat.checked_shr((n&31)*8).unwrap_or(0) as u32);
+            }
+        }}
     }
 
     #[test]

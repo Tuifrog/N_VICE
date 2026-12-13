@@ -307,14 +307,21 @@ fn resolve_scalar_relative_moves(
 )->RelativeBounds {
     let mut bounds=RelativeBounds::new();
     let mut fact=M0Fact::Unknown;
+    let mut sgpr_facts=[M0Fact::Unknown;106];
     let constant=|op:&Operand|match *op {
         Operand::Const(code)=>crate::resource::inline(code),
         Operand::Literal(value)=>Some(value),
         _=>None,
     };
     for inst in list {
-        if leaders.binary_search(&inst.offset).is_ok(){fact=M0Fact::Unknown;}
+        if leaders.binary_search(&inst.offset).is_ok(){
+            fact=M0Fact::Unknown;
+            sgpr_facts.fill(M0Fact::Unknown);
+        }
+        let previous=sgpr_facts;
         if let Some(relative)=inst.operation().scalar_relative_move() {
+            // A relative write may alias any locally tracked SGPR.
+            sgpr_facts.fill(M0Fact::Unknown);
             let mut accepted=false;
             if let Fields::Sop{dst:Some(Operand::Scalar{code:dst,..}),src,..}=inst.fields(wave64)
                 && let [Operand::Scalar{code:src,..}]=src.as_slice()
@@ -343,11 +350,41 @@ fn resolve_scalar_relative_moves(
             continue;
         }
         let op=inst.operation();
-        if let Fields::Sop{dst:Some(Operand::Scalar{code:M0,..}),src,imm}=inst.fields(wave64) {
+        let fields=inst.fields(wave64);
+        // Carry only local, ordinary SGPR facts. Never infer values of
+        // special registers or a dword overwritten by another encoding.
+        let source_fact=|operand:&Operand|match *operand {
+            Operand::Scalar{code:M0,..}=>fact,
+            Operand::Scalar{code,..} if code<106=>previous[usize::from(code)],
+            _=>constant(operand).map_or(M0Fact::Unknown,M0Fact::Exact),
+        };
+        if let Some(Ok(effect))=inst.name().map(|name|effects(inst,&fields,name,lanes,vgprs)) {
+            if let Some((_,writes))=effect {
+                for reg in writes {
+                    if let Reg::S(code)=reg && code<106 {
+                        sgpr_facts[usize::from(code)]=M0Fact::Unknown;
+                    }
+                }
+            }
+        }else{sgpr_facts.fill(M0Fact::Unknown);}
+        if let Fields::Sop{dst:Some(Operand::Scalar{code,..}),src,imm}=&fields
+            && *code<106
+        {
+            let next=match (op,src.as_slice()) {
+                (Operation::SMovB32,[a])=>source_fact(a),
+                (Operation::SMovkI32,_)=>imm.map_or(M0Fact::Unknown,|x|M0Fact::Exact(i32::from(x as i16) as u32)),
+                (Operation::SAndB32,[a,b])=>match (source_fact(a),source_fact(b)) {
+                    (M0Fact::Exact(a),M0Fact::Exact(b))=>M0Fact::Exact(a&b),
+                    (a,b)=>M0Fact::from_bits(a.bits()&b.bits()),
+                },
+                _=>M0Fact::Unknown,
+            };
+            sgpr_facts[usize::from(*code)]=next;
+        }
+        if let Fields::Sop{dst:Some(Operand::Scalar{code:M0,..}),src,imm}=fields {
             if op==Operation::SMovB32 {
                 fact=match src.as_slice() {
-                    [Operand::Scalar{code:M0,..}]=>fact,
-                    [op]=>constant(op).map_or(M0Fact::Unknown,M0Fact::Exact),
+                    [op]=>source_fact(op),
                     _=>M0Fact::Unknown,
                 };
                 continue;
@@ -2109,6 +2146,11 @@ fn effects(
                 regs(c, &mut w)?;
             }
             match opcode {
+                Operation::VDot2cF32F16|Operation::VDot4cI32I8|
+                Operation::VFmacF32|Operation::VFmacF16|Operation::VPkFmacF16|
+                Operation::VMacF32|Operation::VMacLegacyF32=>{
+                    if let Some(d)=&v.dst {regs(d,&mut r)?;}
+                }
                 Operation::VSwapB32 => {
                     regs(&v.src[0], &mut w)?;
                     if let Some(d) = &v.dst {
@@ -2399,6 +2441,34 @@ mod nte2_scalar_ssa_regression_tests {
         check(&[0xbefc_038b,movrel64,0xbf81_0000]); // odd pair index
         check(&[0xbefc_03ff,100,movrel,0xbf81_0000]); // outside SGPR bank
         check(&[0xbefc_038a,0xbf82_0000,movrel,0xbf81_0000]); // new block
+    }
+
+    #[test]
+    fn relative_m0_proof_survives_a_local_sgpr_copy() {
+        let words=[0x8708_ff00u32,5,0xbefc_0308,0xbe85_2e07,0xbf81_0000];
+        let bytes:Vec<u8>=words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let p=build(&bytes,false,16).expect("M0 from bounded ordinary SGPR");
+        let i=p.blocks.iter().flat_map(|b|b.insts.iter()).find(|i|i.machine.offset==12).unwrap();
+        for r in [7,8,11,12] {assert!(i.read(Reg::S(r)).is_some());}
+        assert!(i.read(Reg::S(9)).is_none());
+        // A write from an unproven source must kill s8's fact.
+        let words=[0x8708_ff00u32,5,0xbe88_0301,0xbefc_0308,0xbe85_2e07,0xbf81_0000];
+        let bytes:Vec<u8>=words.into_iter().flat_map(u32::to_le_bytes).collect();
+        assert!(matches!(build(&bytes,false,16),Err(ShaderError::Unsupported{..})));
+    }
+
+    #[test]
+    fn dot_accumulators_are_explicit_operands_in_ssa() {
+        for (opcode,op) in [(2u32,Operation::VDot2cF32F16),(13,Operation::VDot4cI32I8)] {
+            let words=[(opcode<<25)|(5<<17)|(6<<9)|(256+7),0xbf81_0000];
+            let bytes:Vec<u8>=words.into_iter().flat_map(u32::to_le_bytes).collect();
+            let p=build(&bytes,false,16).expect("accumulating dot");
+            let i=&p.blocks[0].insts[0];
+            assert_eq!(i.machine.operation(),op);
+            assert!(operand_reads(&p,i).contains(&Reg::V(5)));
+            assert!(i.read(Reg::V(5)).is_some());
+            assert!(i.write(Reg::V(5)).is_some());
+        }
     }
 
     #[test]
