@@ -61,29 +61,14 @@ impl IntegerRecipe {
                 e.bin(Bin::Or,x,y)
             }
             Align(byte)=>{
-                if byte {
-                    let n=m31(e,third());
+                // Mesa's ISA errata reports a two-bit byte index,
+                // unlike the ambiguous five-bit description in the ISA
+                // manual. Preserve the pre-migration hardware policy.
+                let sh=if byte {
                     let three=e.word(3);
-                    let low=e.bin(Bin::And,n,three);
-                    let sh=e.bin(Bin::Shl,low,three);
-                    let k32=e.word(32);
-                    let left=e.bin(Bin::Sub,k32,sh);
-                    let left=m31(e,left);
-                    let lo=e.bin(Bin::LShr,b,sh);
-                    let hi=e.bin(Bin::Shl,a,left);
-                    let zero=e.word(0);
-                    let aligned=e.cmp(pred::EQ,sh,zero);
-                    let hi=e.select(aligned,zero,hi);
-                    let joined=e.bin(Bin::Or,lo,hi);
-                    let upper=e.bin(Bin::LShr,a,sh);
-                    let four=e.word(4);
-                    let eight=e.word(8);
-                    let second=e.cmp(pred::IUGE,n,four);
-                    let past=e.cmp(pred::IUGE,n,eight);
-                    let r=e.select(second,upper,joined);
-                    return e.select(past,zero,r);
-                }
-                let sh=m31(e,third());
+                    let n=e.bin(Bin::And,third(),three);
+                    e.bin(Bin::Shl,n,three)
+                }else{m31(e,third())};
                 let k32=e.word(32);let lo=e.bin(Bin::LShr,b,sh);
                 let left=e.bin(Bin::Sub,k32,sh);let left=m31(e,left);
                 let hi=e.bin(Bin::Shl,a,left);let zero=e.word(0);
@@ -871,4 +856,23 @@ impl<'a> Lower<'a> {
         self.s.flags|=flags::INT64;
         self.s.m.cast(c,Cast::Trunc,sum,self.s.t.i32)
     }
+}
+
+
+/// Extract 32 bits starting at byte 0..3 of a two-dword operand.
+/// All shifts are statically in 1..31 for the cross-dword forms.
+fn sad_window<E:Scalar32Emitter>(e:&mut E,lo:E::Word,hi:E::Word,index:u32)->E::Word {
+    if index==0 {return lo;}
+    debug_assert!(index<4);
+    let right=e.word(index*8);
+    let left=e.word(32-index*8);
+    let a=e.bin(Bin::LShr,lo,right);
+    let b=e.bin(Bin::Shl,hi,left);
+    e.bin(Bin::Or,a,b)
+}
+
+fn quad_sad_word<E:Scalar32Emitter>(e:&mut E,lo:E::Word,hi:E::Word,
+    reference:E::Word,acc:E::Word,index:u32,masked:bool)->E::Word {
+    let x=sad_window(e,lo,hi,index);
+    PixelRecipe::Sad{bits:8,high:false,masked}.emit(e,x,reference,acc)
 }

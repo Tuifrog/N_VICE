@@ -159,11 +159,18 @@ mod nte2_float_recipe_tests {
 /// integer operations so the driver cannot discard NaNs or signed zeros
 /// under its floating-point optimization policy.
 fn div_fixup_word<E: Scalar32Emitter>(e: &mut E, qi: E::Word, di: E::Word, ni: E::Word) -> E::Word {
-    let ksign=e.word(0x8000_0000);
-    let kabs=e.word(0x7fff_ffff);
-    let kinf=e.word(0x7f80_0000);
-    let quiet=e.word(0x0040_0000);
-    let invalid_nan=e.word(0xffc0_0000);
+    div_fixup_bits(e,qi,di,ni,false)
+}
+
+fn div_fixup_bits<E:Scalar32Emitter>(e:&mut E,qi:E::Word,di:E::Word,ni:E::Word,half:bool)->E::Word {
+    let (sign,abs,inf,quiet,invalid)=if half {
+        (0x8000,0x7fff,0x7c00,0x0200,0xfe00)
+    }else{(0x80000000,0x7fffffff,0x7f800000,0x00400000,0xffc00000)};
+    let ksign=e.word(sign);
+    let kabs=e.word(abs);
+    let kinf=e.word(inf);
+    let quiet=e.word(quiet);
+    let invalid_nan=e.word(invalid);
     let zero=e.word(0);
     let sign=e.bin(Bin::Xor,ni,di);
     let sign=e.bin(Bin::And,sign,ksign);
@@ -188,7 +195,7 @@ fn div_fixup_word<E: Scalar32Emitter>(e: &mut E, qi: E::Word, di: E::Word, ni: E
     let d_qnan=e.bin(Bin::Or,di,quiet);
     // Keep the hardware priority: numerator NaN, denominator NaN,
     // invalid division, infinity, zero, quotient NaN, signed quotient.
-    let r=e.select(q_nan,signed_inf,signed_q);
+    let r=if half {signed_q}else{e.select(q_nan,signed_inf,signed_q)};
     let r=e.select(make_zero,sign,r);
     let r=e.select(make_inf,signed_inf,r);
     let r=e.select(invalid,invalid_nan,r);

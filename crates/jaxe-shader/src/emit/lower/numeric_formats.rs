@@ -212,7 +212,7 @@ impl<'a> Lower<'a> {
         if half_float_recipe(opcode).is_none() && HalfIntOp::decode(opcode).is_none()
             && !matches!(opcode,Operation::VCvtF16F32|Operation::VCvtF32F16|Operation::VCvtF16U16|Operation::VCvtF16I16
                 |Operation::VCvtU16F16|Operation::VCvtI16F16|Operation::VCvtNormI16F16|Operation::VCvtNormU16F16
-                |Operation::VFrexpMantF16|Operation::VFrexpExpI16F16) {
+                |Operation::VFrexpMantF16|Operation::VFrexpExpI16F16|Operation::VDivFixupF16) {
             return None;
         }
         Some(self.valu16_op(inst,opcode,guard))
@@ -224,6 +224,21 @@ impl<'a> Lower<'a> {
         };
         let c = self.cur;
         let f32t = self.s.t.f32;
+        if opcode==Operation::VDivFixupF16 {
+            // Only the exact unscaled special-case form is admitted.
+            // Apply input modifiers to bits, not to a host f32 NaN.
+            if v.clamp||v.omod!=0 {return Err("output modifiers on half division fixup");}
+            let mut words=[None;3];
+            for k in 0..3 {
+                let mut x=self.half_src(inst,k)?;
+                if v.abs>>k&1!=0 {let mask=self.s.m.i32(0x7fff);x=self.s.m.bin(c,Bin::And,x,mask);}
+                if v.neg>>k&1!=0 {let sign=self.s.m.i32(0x8000);x=self.s.m.bin(c,Bin::Xor,x,sign);}
+                words[k]=Some(x);
+            }
+            let r=div_fixup_bits(&mut Scalar32Dxil{module:&mut self.s.m,block:c},
+                words[0].unwrap(),words[1].unwrap(),words[2].unwrap(),true);
+            return self.write_half(inst,r,guard);
+        }
         if matches!(opcode,Operation::VFrexpMantF16|Operation::VFrexpExpI16F16) {
             if v.clamp||v.omod!=0 {return Err("output modifiers on half frexp");}
             let mut bits=self.half_src(inst,0)?;

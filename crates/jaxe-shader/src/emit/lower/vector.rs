@@ -169,6 +169,50 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         match opcode {
+            Operation::VQsadPkU16U8|Operation::VMqsadPkU16U8|Operation::VMqsadU32U8=>{
+                if v.clamp||v.omod!=0||v.abs!=0||v.neg!=0||v.opsel!=0||v.sdwa.is_some()||v.dpp.is_some() {
+                    return Err("modifiers on quad SAD");
+                }
+                let source=self.src64(inst,0)?;
+                let (lo,hi)=self.split64(source);
+                let reference=s(self,1)?;
+                let packed=opcode!=Operation::VMqsadU32U8;
+                let masked=opcode!=Operation::VQsadPkU16U8;
+                let Some(Operand::Vector{reg,..})=v.dst else{return Err("quad SAD destination");};
+                let mut result=[None;4];
+                if packed {
+                    let accum=self.src64(inst,2)?;
+                    let (a,b)=self.split64(accum);
+                    let mut e=Scalar32Dxil{module:&mut self.s.m,block:c};
+                    for i in 0..4 {
+                        let acc=packed_component(&mut e,if i<2{a}else{b},i%2,16,false);
+                        result[i as usize]=Some(quad_sad_word(&mut e,lo,hi,reference,acc,i,masked));
+                    }
+                    for i in 0..2usize {
+                        let word=pack_scalar16(&mut e,false,false,result[2*i].unwrap(),result[2*i+1].unwrap());
+                        result[i]=Some(word);
+                    }
+                }else{
+                    let source=*v.src.get(2).ok_or("quad SAD accumulator")?;
+                    for i in 0..4u8 {
+                        let r=match source {
+                            Operand::Vector{reg,..}=>Reg::V(reg.checked_add(i).ok_or("quad SAD VGPR range")?),
+                            Operand::Scalar{code,..} if code!=NULL=>Reg::S(code.checked_add(i).ok_or("quad SAD SGPR range")?),
+                            _=>return Err("quad SAD accumulator is not a register range"),
+                        };
+                        let acc=self.i32_of(inst.read(r).ok_or("an unread quad SAD accumulator")?)?;
+                        result[i as usize]=Some(quad_sad_word(&mut Scalar32Dxil{module:&mut self.s.m,block:c},
+                            lo,hi,reference,acc,u32::from(i),masked));
+                    }
+                }
+                // Read every accumulator before writing the first output;
+                // the guest may use the same register range for both.
+                for i in 0..if packed {2}else{4} {
+                    let dst=reg.checked_add(i as u8).ok_or("quad SAD result range")?;
+                    self.write(inst,Reg::V(dst),result[i].unwrap(),guard);
+                }
+                Ok(())
+            }
             Operation::VDot2F32F16|Operation::VDot2cF32F16=>{
                 let implicit=opcode==Operation::VDot2cF32F16;
                 if v.abs!=0||v.neg!=0||v.neg_hi!=0||v.opsel!=0
@@ -805,8 +849,9 @@ impl<'a> Lower<'a> {
         let m0=self.i32_of(inst.read(Reg::S(crate::ir::M0)).ok_or("M0")?)?;
         let c=self.cur;
         let (si,di)=relative_indices(&mut Scalar32Dxil {module:&mut self.s.m,block:c},m0,op.source,op.destination,op.split);
-        let mut read_indexed=|l:&mut Self,base:u8,index:V|->Result<V,Why>{
-            let mut value=l.s.m.i32(0);
+        let read_indexed=|l:&mut Self,base:u8,index:V|->Result<V,Why>{
+            let fallback=inst.read(Reg::V(0)).ok_or("an unread out-of-range VGPR source")?;
+            let mut value=l.i32_of(fallback)?;
             for &(reg,old) in &inst.reads {
                 let Reg::V(reg)=reg else{continue;};
                 let Some(offset)=reg.checked_sub(base) else{continue;};

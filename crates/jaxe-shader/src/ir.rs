@@ -396,10 +396,7 @@ fn resolve_scalar_relative_moves(
             if matches!(op,Operation::SCmovB32|Operation::SCmovkI32|Operation::SCselectB32
                 |Operation::SBrevB32|Operation::SNotB32|Operation::SBcnt0I32B32|Operation::SBcnt1I32B32
                 |Operation::SBitset0B32|Operation::SBitset1B32|Operation::SMinU32|Operation::SMaxU32) {
-                let value=|o:&Operand|match *o {
-                    Operand::Scalar{code:M0,..}=>fact,
-                    _=>constant(o).map_or(M0Fact::Unknown,M0Fact::Exact),
-                };
+                let value=&source_fact;
                 fact=match (op,src.as_slice()) {
                     (Operation::SCmovkI32,_)=>fact.merge(imm.map_or(M0Fact::Unknown,|x|M0Fact::Exact(i32::from(x as i16) as u32))),
                     (Operation::SCmovB32,[a])=>fact.merge(value(a)),
@@ -412,10 +409,7 @@ fn resolve_scalar_relative_moves(
                 continue;
             }
             if op==Operation::SAddU32 {
-                let value=|o:&Operand|match *o {
-                    Operand::Scalar{code:M0,..}=>fact,
-                    _=>constant(o).map_or(M0Fact::Unknown,M0Fact::Exact),
-                };
+                let value=&source_fact;
                 fact=match src.as_slice() {
                     [a,b]=>match (value(a),value(b)) {
                         (M0Fact::Exact(a),M0Fact::Exact(b))=>M0Fact::Exact(a.wrapping_add(b)),
@@ -435,23 +429,19 @@ fn resolve_scalar_relative_moves(
             if matches!(op,Operation::SBfeU32|Operation::SBfmB32) {
                 fact=match src.as_slice() {
                     [a,b] if op==Operation::SBfeU32=>{
-                        if let Some(control)=constant(b) {
+                        if let M0Fact::Exact(control)=source_fact(b) {
                             let offset=control&31;
                             let width=(control>>16)&127;
                             let mask=if width>=32 {u32::MAX}else{(1u32<<width)-1};
                             let extract=|value:u32|(value>>offset)&mask;
-                            match a {
-                                Operand::Scalar{code:M0,..}=>match fact {
-                                    M0Fact::Exact(x)=>M0Fact::Exact(extract(x)),
-                                    M0Fact::Bits(x)=>M0Fact::Bits(extract(x)),
-                                    M0Fact::Unknown=>M0Fact::Bits(extract(u32::MAX)),
-                                },
-                                _=>constant(a).map_or(M0Fact::Bits(extract(u32::MAX)),|x|M0Fact::Exact(extract(x))),
+                            match source_fact(a) {
+                                M0Fact::Exact(x)=>M0Fact::Exact(extract(x)),
+                                x=>M0Fact::from_bits(extract(x.bits())),
                             }
                         }else{M0Fact::Unknown}
                     }
-                    [a,b]=>match (constant(a),constant(b)) {
-                        (Some(width),Some(offset))=>M0Fact::Exact(((1u32<<(width&31))-1)<<(offset&31)),
+                    [a,b]=>match (source_fact(a),source_fact(b)) {
+                        (M0Fact::Exact(width),M0Fact::Exact(offset))=>M0Fact::Exact(((1u32<<(width&31))-1)<<(offset&31)),
                         _=>M0Fact::Unknown,
                     },
                     _=>M0Fact::Unknown,
@@ -460,10 +450,7 @@ fn resolve_scalar_relative_moves(
                 continue;
             }
             if matches!(op,Operation::SAndB32|Operation::SOrB32|Operation::SXorB32|Operation::SLshlB32|Operation::SLshrB32) {
-                let operand_fact=|o:&Operand|match *o {
-                    Operand::Scalar{code:M0,..}=>fact,
-                    _=>constant(o).map_or(M0Fact::Unknown,M0Fact::Exact),
-                };
+                let operand_fact=&source_fact;
                 fact=match src.as_slice() {
                     [a,b]=>{
                         let (a,b)=(operand_fact(a),operand_fact(b));
@@ -2170,6 +2157,15 @@ fn effects(
                 Operation::VDivFmasF32 | Operation::VDivFmasF64 => r.extend(mask(VCC)),
                 _ => {}
             }
+            // GFX10 out-of-range VGPR reads use VGPR0. This is a real
+            // operand dependency, not an undefined value or constant zero.
+            if src_indexed {r.push(Reg::V(0));}
+            // Relative writes preserve every unselected destination even
+            // with full EXEC. Keep these dependencies in operand_reads(),
+            // not just the predicated-write reads added during SSA build.
+            if dst_indexed || relative.is_some_and(|m|m.swap) {
+                r.extend(w.iter().copied().filter(|r|matches!(r,Reg::V(_))));
+            }
             if matches!(opcode, Operation::VInterpMovF32 | Operation::VInterpP1F32 | Operation::VInterpP1llF16 | Operation::VInterpP1lvF16 | Operation::VInterpP2F16 | Operation::VInterpP2F32) || src_indexed || dst_indexed {
                 r.push(Reg::S(M0));
             }
@@ -2525,6 +2521,9 @@ mod nte2_scalar_ssa_regression_tests {
                 (5..16).map(Reg::V).collect::<Vec<_>>());
             assert!(i.read(Reg::S(M0)).is_some());
             assert!((5..16).all(|r|i.read(Reg::V(r)).is_some()));
+            let operands=operand_reads(&p,i);
+            assert!(operands.contains(&Reg::V(0)));
+            assert!((5..16).all(|r|operands.contains(&Reg::V(r))));
         }
     }
 

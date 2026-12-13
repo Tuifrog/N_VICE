@@ -946,7 +946,7 @@ mod nte2_scalar_production_tests {
                 (Operation::VMadI32I24,signed.wrapping_add(d)),
                 (Operation::VBfiB32,(a&b)|(!a&d)),
                 (Operation::VAlignbitB32,(concat>>(d&31))as u32),
-                (Operation::VAlignbyteB32,concat.checked_shr((d&31)*8).unwrap_or(0)as u32),
+                (Operation::VAlignbyteB32,(concat>>((d&3)*8))as u32),
                 (Operation::VBfmB32,((1u32<<(a&31))-1).wrapping_shl(b)),
                 (Operation::SBfmB32,((1u32<<(a&31))-1).wrapping_shl(b)),
                 (Operation::VMin3U32,u[0]),(Operation::VMax3U32,u[2]),(Operation::VMed3U32,u[1]),
@@ -1599,12 +1599,55 @@ mod nte2_scalar_production_tests {
     }
 
     #[test]
+    fn half_div_fixup_preserves_special_values_and_payloads() {
+        let edge=[0,0x8000,1,0x8001,0x3c00,0xbc00,0x7bff,0xfbff,0x7c00,0xfc00,0x7c01,0xfc02,0x7e55,0xfeaa];
+        let oracle=|q:u32,d:u32,n:u32| {
+            let (da,na)=(d&0x7fff,n&0x7fff);
+            let sign=(d^n)&0x8000;
+            if na>0x7c00 {n|0x200}
+            else if da>0x7c00 {d|0x200}
+            else if (da==0&&na==0)||(da==0x7c00&&na==0x7c00) {0xfe00}
+            else if da==0||na==0x7c00 {sign|0x7c00}
+            else if da==0x7c00||na==0 {sign}
+            else {sign|(q&0x7fff)}
+        };
+        for q in edge {for d in edge {for n in edge {
+            assert_eq!(div_fixup_bits(&mut Cpu,q,d,n,true),oracle(q,d,n));
+        }}}
+        for x in 0..=65535u32 {
+            assert_eq!(div_fixup_bits(&mut Cpu,x,0x3c00,0xbc00,true),oracle(x,0x3c00,0xbc00));
+            assert_eq!(div_fixup_bits(&mut Cpu,0x3c00,x,0xbc00,true),oracle(0x3c00,x,0xbc00));
+            assert_eq!(div_fixup_bits(&mut Cpu,0x3c00,0xbc00,x,true),oracle(0x3c00,0xbc00,x));
+        }
+    }
+
+    #[test]
+    fn quad_sad_windows_match_independent_byte_reference() {
+        let mut seed=0x6a09e667u32;
+        for _ in 0..16384 {
+            seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let lo=seed;
+            seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let hi=seed;
+            let reference=lo.rotate_left(9)^hi;
+            let accumulator=hi.rotate_left(13);
+            let bytes=((u64::from(hi)<<32)|u64::from(lo)).to_le_bytes();
+            for i in 0..4 {for masked in [false,true] {
+                let expected=bytes[i..i+4].iter().zip(reference.to_le_bytes()).fold(accumulator,|sum,(&x,y)|{
+                    sum.wrapping_add(if masked&&y==0 {0}else{u32::from(x.abs_diff(y))})
+                });
+                assert_eq!(quad_sad_word(&mut Cpu,lo,hi,reference,accumulator,i as u32,masked),expected);
+            }}
+        }
+    }
+
+    #[test]
     fn byte_align_all_guest_offsets() {
         let (recipe,_)=IntegerRecipe::decode(Operation::VAlignbyteB32).unwrap();
         for a in [0,1,0x01234567,u32::MAX] {for b in [0,1,0x89abcdef,u32::MAX] {
             for n in 0..=255u32 {
                 let concat=(u64::from(a)<<32)|u64::from(b);
-                assert_eq!(recipe.emit(&mut Cpu,a,b,Some(n)),concat.checked_shr((n&31)*8).unwrap_or(0) as u32);
+                assert_eq!(recipe.emit(&mut Cpu,a,b,Some(n)),(concat>>((n&3)*8)) as u32);
             }
         }}
     }
