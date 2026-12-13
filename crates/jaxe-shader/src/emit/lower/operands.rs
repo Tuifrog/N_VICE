@@ -292,12 +292,16 @@ impl<'a> Lower<'a> {
     /// to nearest even ([`Self::f16_bits`]). (`f` is an f32 result of halves here;
     /// rounding it again to 16 bits gives the rounding of the exact result, 24 bits being
     /// more than twice 11 and two.)
-    // shortcut: rounding toward +-infinity, or a mode not known at this point (paths that
-    // set it differently join, or a write of a register), rounds to nearest even; the
-    // title has neither.
+    // An unknown MODE at a control-flow join retains nearest-even.
+    // Known directed modes narrow the available f32 result explicitly.
     fn f16_narrow(&mut self, f: V) -> V {
-        let rtz = self.mode16 == Some(3);
-        self.f16_bits(f, rtz)
+        match self.mode16 {
+            Some(mode @ (1|2))=>{
+                let x=self.as_int(f);
+                narrow_f32_directed(&mut Scalar32Dxil{module:&mut self.s.m,block:self.cur},x,mode==1)
+            }
+            mode=>self.f16_bits(f,mode==Some(3)),
+        }
     }
 
     /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even, on

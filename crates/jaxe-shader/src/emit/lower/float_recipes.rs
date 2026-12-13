@@ -968,3 +968,54 @@ impl<'a> Lower<'a> {
         value
     }
 }
+
+
+/// Directed narrowing of an exact f32 bit pattern. Start at the
+/// toward-zero result and increment its magnitude only if the source
+/// is finite, the conversion lost bits and the direction is away
+/// from zero. Neither overflow nor a subnormal requires an invalid
+/// shift. Preserve the existing quiet-NaN payload policy.
+fn narrow_f32_directed<E:Scalar32Emitter>(e:&mut E,x:E::Word,positive:bool)->E::Word {
+    let truncated=narrow_f32_word(e,x,true);
+    let zero=e.word(0);let one=e.word(1);
+    let magmask=e.word(0x7fffffff);
+    let a=e.bin(Bin::And,x,magmask);
+    let negative=e.cmp(pred::SLT,x,zero);
+    let direction=if positive {e.not_condition(negative)}else{negative};
+    let inf=e.word(0x7f800000);
+    let finite=e.cmp(pred::IULT,a,inf);
+    let max_half=e.word(0x477fe000);
+    let overflow=e.cmp(pred::IUGT,a,max_half);
+    let low13=e.word(8191);
+    let normal_rem=e.bin(Bin::And,a,low13);
+    let normal_rem=e.cmp(pred::NE,normal_rem,zero);
+    let normal_inexact=e.or_condition(overflow,normal_rem);
+    let k23=e.word(23);
+    let exp=e.bin(Bin::LShr,a,k23);
+    let k126=e.word(126);
+    let shift=e.bin(Bin::Sub,k126,exp);
+    let k31=e.word(31);
+    let large=e.cmp(pred::IUGT,shift,k31);
+    let shift=e.select(large,k31,shift);
+    let power=e.bin(Bin::Shl,one,shift);
+    let mask=e.bin(Bin::Sub,power,one);
+    let fracmask=e.word(0x7fffff);
+    let frac=e.bin(Bin::And,a,fracmask);
+    let hidden=e.word(0x800000);
+    let mant=e.bin(Bin::Or,frac,hidden);
+    let rem=e.bin(Bin::And,mant,mask);
+    let rem=e.cmp(pred::NE,rem,zero);
+    let min_half=e.word(0x33800000);
+    let tiny=e.cmp(pred::IULT,a,min_half);
+    let nonzero=e.cmp(pred::NE,a,zero);
+    let tiny_nonzero=e.and_condition(tiny,nonzero);
+    let sub_inexact=e.or_condition(rem,tiny_nonzero);
+    let sub_inexact=e.and_condition(sub_inexact,nonzero);
+    let min_normal=e.word(0x38800000);
+    let sub=e.cmp(pred::IULT,a,min_normal);
+    let inexact=e.select_condition(sub,sub_inexact,normal_inexact);
+    let inc=e.and_condition(finite,direction);
+    let inc=e.and_condition(inc,inexact);
+    let inc=e.condition_word(inc);
+    e.bin(Bin::Add,truncated,inc)
+}

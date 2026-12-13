@@ -1,28 +1,31 @@
-/// The round mode of 16-bit float results (MODE bits 3:2: 0 nearest even, 3 toward zero)
-/// after `inst`, from `mode` before it (`None`: not known). The title writes that field
-/// alone, with a constant (`s_setreg_imm32_b32 hwreg(HW_REG_MODE, 2, 2)`, 0 or 3).
-fn round16_after(inst: &Inst, mode: Option<u8>) -> Option<u8> {
-    match (inst.name(), &inst.fields) {
-        ("s_round_mode", Fields::Sopp { imm }) => Some((imm >> 2 & 3) as u8),
-        (
-            "s_setreg_imm32_b32" | "s_setreg_b32",
-            Fields::Sop {
-                src, imm: Some(h), ..
-            },
-        ) => {
-            let (id, off, size) = (h & 0x3F, h >> 6 & 0x1F, (h >> 11 & 0x1F) + 1);
-            // (register 1 is MODE; a write that misses bits 3:2 leaves them)
-            if id != 1 || off >= 4 || off + size <= 2 {
-                return mode;
-            }
-            match src.first() {
-                Some(&Operand::Literal(x)) if off <= 2 && off + size >= 4 => {
-                    Some((x >> (2 - off) & 3) as u8)
-                }
-                _ => None,
-            }
+/// MODE bits 3:2: nearest-even, +infinity, -infinity, toward-zero.
+/// Preserve known bits across partial writes.
+fn merge_round16(mode:Option<u8>,offset:u16,size:u16,value:Option<u32>)->Option<u8> {
+    let end=offset+size;
+    let start=offset.max(2);
+    let end=end.min(4);
+    if start>=end {return mode;}
+    let mask=(((1u8<<(end-start))-1)<<(start-2))&3;
+    let value=value?;
+    let written=(((value>>(start-offset)) as u8)<<(start-2))&mask;
+    if mask==3 {Some(written)}
+    else {mode.map(|old|(old&!mask)|written)}
+}
+
+fn round16_after(inst:&Inst,mode:Option<u8>)->Option<u8> {
+    match (inst.machine.operation(),&inst.fields) {
+        (Operation::SRoundMode,Fields::Sopp{imm})=>Some((imm>>2&3)as u8),
+        (Operation::SSetregImm32B32|Operation::SSetregB32,Fields::Sop{src,imm:Some(h),..})=>{
+            let (id,off,size)=(h&0x3f,h>>6&0x1f,(h>>11&0x1f)+1);
+            if id!=1 {return mode;}
+            let value=match src.first() {
+                Some(&Operand::Literal(x))=>Some(x),
+                Some(&Operand::Const(code))=>crate::resource::inline(code),
+                _=>None,
+            };
+            merge_round16(mode,off,size,value)
         }
-        _ => mode,
+        _=>mode,
     }
 }
 

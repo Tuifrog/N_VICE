@@ -271,6 +271,7 @@ impl<'a> Lower<'a> {
 
     /// Used only after the structural proof of a neutral absent lane.
     fn scc_data_value(&mut self,scc:Value)->Result<V,Why> {
+        if self.mask_data!=MaskData::Console {return Err(LANE_MASK);}
         let &(m,any)=self.x.st.scc_data.get(&scc).ok_or(LANE_MASK)?;
         self.reduce_scc_mask(scc,m,any)
     }

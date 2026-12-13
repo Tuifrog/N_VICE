@@ -1590,7 +1590,8 @@ impl<'a> Lanes<'a> {
                 {
                     let any=!self.scc_every.contains(&scc);
                     let witness=if any{m}else{self.b.not(m)};
-                    if self.b.implies(witness,exec) {
+                    // BDD exhaustion cannot establish a valid proof.
+                    if !self.b.overflow && self.b.implies(witness,exec) && !self.b.overflow {
                         self.scc_data.insert(scc,(m,any));
                     }
                 }

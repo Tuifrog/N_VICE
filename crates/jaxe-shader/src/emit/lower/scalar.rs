@@ -35,6 +35,18 @@ impl<'a> Lower<'a> {
         {
             return Err("a guest quad mask in host lane layout");
         }
+        if opcode==Operation::SGetregB32 {
+            // The statically tracked round-mode field is known. Do
+            // not synthesize the other hardware-register bits.
+            let h=imm.ok_or("a hardware register field")?;
+            let (id,off,size)=(h&0x3f,h>>6&31,(h>>11&31)+1);
+            if id!=1||off<2||off+size>4 {return Err("an unmodelled hardware register field");}
+            let mode=self.mode16.ok_or("an unknown guest rounding mode")?;
+            let value=(u32::from(mode)>>(off-2))&((1u32<<size)-1);
+            let value=self.s.m.i32(value);
+            self.set(lo,Val::I32(value));
+            return Ok(());
+        }
         if opcode == Operation::SGetpcB64 {
             // The address of the next instruction is no number the host has: tables in
             // the code are read by their tracked address. As a number the counter is
@@ -1547,6 +1559,42 @@ mod nte2_scalar_production_tests {
                 for i in 0..32/bits {sum+=field(a,i)*field(b,i);}
                 assert_eq!(PackedDot{bits,signed}.emit(&mut Cpu,a,b,d),sum as u32);
             }}
+        }
+    }
+
+    #[test]
+    fn directed_half_rounding_and_partial_mode_writes() {
+        for old in 0..4u8 {
+            for offset in 0..32u16 {for size in 1..=32-offset {
+                for value in [0u32,1,2,3,u32::MAX,0xaaaaaaaa] {
+                    let mask=if size==32{u32::MAX}else{((1u32<<size)-1)<<offset};
+                    let word=(u32::from(old)<<2)&!mask | (value<<offset)&mask;
+                    assert_eq!(merge_round16(Some(old),offset,size,Some(value)),Some((word>>2&3)as u8));
+                }
+            }}
+        }
+        let val=|h:u32| {
+            let e=(h>>10)&31;let m=h&1023;
+            if e==0 {(m as f32)*2f32.powi(-24)}else{((m|1024)as f32)*2f32.powi(e as i32-25)}
+        };
+        for h in 0..0x7bffu32 {
+            let x=val(h);let next=val(h+1);
+            let mid=(x+next)*0.5;
+            for sign in [0u32,0x80000000] {
+                let exact=x.to_bits()|sign;
+                let mid=mid.to_bits()|sign;
+                let hs=sign>>16;
+                assert_eq!(narrow_f32_directed(&mut Cpu,exact,true),h|hs);
+                assert_eq!(narrow_f32_directed(&mut Cpu,exact,false),h|hs);
+                assert_eq!(narrow_f32_directed(&mut Cpu,mid,true),(if sign==0{h+1}else{h})|hs);
+                assert_eq!(narrow_f32_directed(&mut Cpu,mid,false),(if sign==0{h}else{h+1})|hs);
+            }
+        }
+        for (x,up,down) in [(0x00000001,1,0),(0x80000001,0x8000,0x8001),
+            (0x7f7fffff,0x7c00,0x7bff),(0xff7fffff,0xfbff,0xfc00),
+            (0x7f800000,0x7c00,0x7c00),(0xff800000,0xfc00,0xfc00)] {
+            assert_eq!(narrow_f32_directed(&mut Cpu,x,true),up);
+            assert_eq!(narrow_f32_directed(&mut Cpu,x,false),down);
         }
     }
 
