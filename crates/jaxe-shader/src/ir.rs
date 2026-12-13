@@ -290,6 +290,27 @@ fn resolve_scalar_relative_moves(
                 fact=imm.map_or(M0Fact::Unknown,|value|M0Fact::Exact(i32::from(value as i16) as u32));
                 continue;
             }
+            if op==Operation::SAddU32 {
+                let value=|o:&Operand|match *o {
+                    Operand::Scalar{code:M0,..}=>fact,
+                    _=>constant(o).map_or(M0Fact::Unknown,M0Fact::Exact),
+                };
+                fact=match src.as_slice() {
+                    [a,b]=>match (value(a),value(b)) {
+                        (M0Fact::Exact(a),M0Fact::Exact(b))=>M0Fact::Exact(a.wrapping_add(b)),
+                        (M0Fact::Bits(a),M0Fact::Exact(b))|(M0Fact::Exact(b),M0Fact::Bits(a))
+                        |(M0Fact::Bits(a),M0Fact::Bits(b))=>{
+                            match a.checked_add(b) {
+                                Some(max)=>M0Fact::Bits(u32::MAX.checked_shr(max.leading_zeros()).unwrap_or(0)),
+                                None=>M0Fact::Unknown,
+                            }
+                        }
+                        _=>M0Fact::Unknown,
+                    },
+                    _=>M0Fact::Unknown,
+                };
+                continue;
+            }
             if matches!(op,Operation::SBfeU32|Operation::SBfmB32) {
                 fact=match src.as_slice() {
                     [a,b] if op==Operation::SBfeU32=>{

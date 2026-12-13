@@ -514,14 +514,15 @@ impl<'a> Lower<'a> {
     /// A mask-derived SCC must be reduced across the console wave,
     /// not substituted with the current lane's bit. Only materialize it
     /// at a direct use in the defining block, under the existing
-    /// scc_some wave-transport restrictions; joins use their own path.
+    /// neutral-lane proof and wave-transport restrictions; joins use
+    /// their existing path.
     fn scalar_condition_value(&mut self,v:Value)->Result<V,Why> {
         match self.get(v) {
             Ok(Val::Bit(x))=>Ok(x),
             Err(_) if self.mask_data==MaskData::Console
                 && self.def_block.get(&v)==Some(&self.cur_ir)
-                && self.x.st.scc_some.contains_key(&v) => {
-                let x=self.scc_some(v)?;
+                && self.x.st.scc_data.contains_key(&v) => {
+                let x=self.scc_data_value(v)?;
                 self.set(Some(v),Val::Bit(x));
                 Ok(x)
             }
@@ -1491,6 +1492,17 @@ mod nte2_scalar_production_tests {
             assert_eq!(clamp_integer(&mut Cpu,seed,true,16),((seed as i32).clamp(-32768,32767)) as u32);
             assert_eq!(clamp_integer(&mut Cpu,seed,false,16),seed.min(65535));
         }
+    }
+
+    #[test]
+    fn packed_integer_conversions_preserve_order_and_saturate() {
+        let edges=[0u32,1,32767,32768,65535,65536,0x7fffffff,0x80000000,0xffff8000,0xffff7fff,u32::MAX];
+        for a in edges {for b in edges {
+            let signed=|x:u32|((x as i32).clamp(-32768,32767) as u32)&65535;
+            let unsigned=|x:u32|x.min(65535);
+            assert_eq!(pack_sat16(&mut Cpu,a,b,true),signed(a)|(signed(b)<<16));
+            assert_eq!(pack_sat16(&mut Cpu,a,b,false),unsigned(a)|(unsigned(b)<<16));
+        }}
     }
 
     #[test]

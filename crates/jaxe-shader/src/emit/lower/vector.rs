@@ -425,6 +425,27 @@ impl<'a> Lower<'a> {
                 let r=pack_scalar16(&mut Scalar32Dxil{module:&mut self.s.m,block:c},false,false,a,b);
                 int(self,r)
             }
+            Operation::VCvtPkU16U32 | Operation::VCvtPkI16I32 => {
+                if v.abs!=0||v.neg!=0||v.omod!=0||v.opsel!=0||v.sdwa.is_some()||v.dpp.is_some()||v.clamp {
+                    return Err("modifiers on packed integer conversion");
+                }
+                let (a,b)=(s(self,0)?,s(self,1)?);
+                let r=pack_sat16(&mut Scalar32Dxil{module:&mut self.s.m,block:c},a,b,opcode==Operation::VCvtPkI16I32);
+                int(self,r)
+            }
+            Operation::VCvtPknormI16F32 | Operation::VCvtPknormU16F32 => {
+                if v.clamp||v.omod!=0||v.opsel!=0||v.sdwa.is_some()||v.dpp.is_some() {
+                    return Err("output modifiers on packed float normalization");
+                }
+                let signed=opcode==Operation::VCvtPknormI16F32;
+                let (a,b)=(f(self,0)?,f(self,1)?);
+                let a=self.as_int(a);
+                let b=self.as_int(b);
+                let a=self.norm_f32_word(a,signed);
+                let b=self.norm_f32_word(b,signed);
+                let r=pack_scalar16(&mut Scalar32Dxil{module:&mut self.s.m,block:c},false,false,a,b);
+                int(self,r)
+            }
             Operation::VCvtPkrtzF16F32 => {
                 let (a, bb) = (f(self, 0)?, f(self, 1)?);
                 // (toward zero whatever MODE says)

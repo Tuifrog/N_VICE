@@ -614,6 +614,9 @@ pub struct Structured {
     /// SCC values a mask operation sets when some lane's bit of its result is set, with that
     /// lane bit: as data such an SCC is "some lane of the wave has it".
     pub scc_some: HashMap<Value, Bool>,
+    /// Mask-derived SCC with a proof that absent lanes are neutral.
+    /// The boolean selects ANY (true) or ALL (false).
+    pub scc_data: HashMap<Value,(Bool,bool)>,
     /// Per block closed by an `s_cbranch_execz` a stripped form left out
     /// ([`crate::ir::left`]): the lane's own condition for it (its EXEC bit is clear there).
     /// The console's wave takes the branch when that holds in every lane.
@@ -734,6 +737,7 @@ struct Lanes<'a> {
     /// For branches: SCC of a mask operation ("some lane is set") as the
     /// lane's own bit.
     scc_lane: Map<Value, Bool>,
+    scc_data: Map<Value,(Bool,bool)>,
     /// Joins resolved to a constant, to check once all edges are known.
     joins: Vec<Join>,
     /// [`Atom::Phi`] joins created in the current pass, resolved in
@@ -830,6 +834,7 @@ impl<'a> Lanes<'a> {
             other: Map::default(),
             seen: Vec::new(),
             scc_lane: Map::default(),
+            scc_data: Map::default(),
             joins: Vec::new(),
             phi_joins: Vec::new(),
             phi_join_ids: HashSet::new(),
@@ -851,6 +856,7 @@ impl<'a> Lanes<'a> {
         self.other.clear();
         self.seen.clear();
         self.scc_lane.clear();
+        self.scc_data.clear();
         self.scc_quad.clear();
         self.scc_every.clear();
         self.wave_any.fill(None);
@@ -1183,6 +1189,7 @@ impl<'a> Lanes<'a> {
                 .filter(|(scc, _)| !self.scc_every.contains(scc))
                 .map(|(&scc, &m)| (scc, m))
                 .collect(),
+            scc_data:self.scc_data.into_iter().collect(),
             phi_masks,
             left,
             revived,
@@ -1427,7 +1434,7 @@ impl<'a> Lanes<'a> {
                 else {
                     // Do not turn a wave-reduced SCC into a per-lane test.
                     // Such a condition needs an explicit wave vote.
-                    if self.scc_lane.contains_key(&scc){return None;}
+                    if self.scc_lane.contains_key(&scc)&&!self.scc_data.contains_key(&scc){return None;}
                     let born=self.born(scc);
                     let u=self.b.atom(Atom::Uniform(scc),born);
                     (self.b.ite(u,a,old),None)
@@ -1570,6 +1577,20 @@ impl<'a> Lanes<'a> {
                         && self.b.support(own).iter().all(|a| matches!(a, Atom::Uniform(_)))
                     {
                         self.scc_lane.insert(scc, own);
+                    }
+                }
+                // A vote over host participants is also a vote over the
+                // guest wave only if every absent lane is neutral. For
+                // ALL this means no absent lane can be a counterexample.
+                if let Some(scc)=inst.write(Reg::Scc)
+                    && let Some(&m)=self.scc_lane.get(&scc)
+                    && let Some(exec)=exec
+                    && !self.scc_quad.contains_key(&scc)
+                {
+                    let any=!self.scc_every.contains(&scc);
+                    let witness=if any{m}else{self.b.not(m)};
+                    if self.b.implies(witness,exec) {
+                        self.scc_data.insert(scc,(m,any));
                     }
                 }
             }

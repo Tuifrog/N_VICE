@@ -902,3 +902,69 @@ impl<'a> Lower<'a> {
         frexp_word(&mut Scalar32Dxil {module:&mut self.s.m,block:c},bits,leading,half)
     }
 }
+
+
+impl<'a> Lower<'a> {
+    /// Exact mathematical snorm/unorm reference for binary32.
+    /// The 24-bit mantissa times a 16-bit scale fits in 40 bits.
+    /// Perform one nearest-even rounding, without an intermediate f32
+    /// multiply rounding. Hardware differential validation remains needed.
+    fn norm_f32_word(&mut self,bits:V,signed:bool)->V {
+        let c=self.cur;
+        let m=&mut self.s.m;
+        let zero=m.i32(0);
+        let mask=m.i32(0x7fffffff);
+        let mag=m.bin(c,Bin::And,bits,mask);
+        let negative=m.cmp(c,pred::SLT,bits,zero);
+        let k23=m.i32(23);
+        let exp=m.bin(c,Bin::LShr,mag,k23);
+        let hidden=m.i32(0x00800000);
+        let frac_mask=m.i32(0x007fffff);
+        let frac=m.bin(c,Bin::And,mag,frac_mask);
+        let mant=m.bin(c,Bin::Or,frac,hidden);
+        let scale=if signed{32767}else{65535};
+        let k150=m.i32(150);
+        let shift=m.bin(c,Bin::Sub,k150,exp);
+        let k24=m.i32(24);
+        let k41=m.i32(41);
+        let small=m.cmp(c,pred::IULT,shift,k24);
+        let shift=m.select(c,small,k24,shift);
+        let large=m.cmp(c,pred::IUGT,shift,k41);
+        let shift=m.select(c,large,k41,shift);
+        let ty=m.int(64);
+        let shift=m.cast(c,Cast::ZExt,shift,ty);
+        let mant=m.cast(c,Cast::ZExt,mant,ty);
+        let scale64=m.int_const(ty,scale);
+        let product=m.bin(c,Bin::Mul,mant,scale64);
+        let q=m.bin(c,Bin::LShr,product,shift);
+        let one=m.int_const(ty,1);
+        let power=m.bin(c,Bin::Shl,one,shift);
+        let mask=m.bin(c,Bin::Sub,power,one);
+        let rem=m.bin(c,Bin::And,product,mask);
+        let half=m.bin(c,Bin::LShr,power,one);
+        let above=m.cmp(c,pred::IUGT,rem,half);
+        let tie=m.cmp(c,pred::EQ,rem,half);
+        let low=m.bin(c,Bin::And,q,one);
+        let z64=m.int_const(ty,0);
+        let odd=m.cmp(c,pred::NE,low,z64);
+        let tie_odd=m.bin(c,Bin::And,tie,odd);
+        let up=m.bin(c,Bin::Or,above,tie_odd);
+        let up=m.cast(c,Cast::ZExt,up,ty);
+        let q=m.bin(c,Bin::Add,q,up);
+        let value=m.cast(c,Cast::Trunc,q,self.s.t.i32);
+        let min_exp=m.i32(110);
+        let tiny=m.cmp(c,pred::IULT,exp,min_exp);
+        let value=m.select(c,tiny,zero,value);
+        let one_f=m.i32(0x3f800000);
+        let saturated=m.cmp(c,pred::IUGE,mag,one_f);
+        let scale=m.i32(scale as u32);
+        let value=m.select(c,saturated,scale,value);
+        let inf=m.i32(0x7f800000);
+        let nan=m.cmp(c,pred::IUGT,mag,inf);
+        let value=m.select(c,nan,zero,value);
+        let neg=if signed{m.bin(c,Bin::Sub,zero,value)}else{zero};
+        let value=m.select(c,negative,neg,value);
+        self.s.flags|=flags::INT64;
+        value
+    }
+}

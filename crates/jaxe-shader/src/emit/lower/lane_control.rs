@@ -61,7 +61,10 @@ impl<'a> Lower<'a> {
                     .copied()
                     .unwrap_or("a lane mask from a carry")
             }),
-            Atom::Uniform(v) => match self.get(v)? {
+            Atom::Uniform(v) => match if at==self.cur && self.x.st.scc_data.contains_key(&v)
+                && self.def_block.get(&v)==Some(&self.cur_ir) {
+                    self.scalar_condition_value(v).map(Val::Bit)
+                }else{self.get(v)}? {
                 Val::Bit(x) => Ok(x),
                 Val::I32(x) => {
                     let z = self.s.m.i32(0);
@@ -263,6 +266,16 @@ impl<'a> Lower<'a> {
     /// exchange theirs, which needs every lane there.
     fn scc_some(&mut self, scc: Value) -> Result<V, Why> {
         let &m = self.x.st.scc_some.get(&scc).ok_or(LANE_MASK)?;
+        self.reduce_scc_mask(scc,m,true)
+    }
+
+    /// Used only after the structural proof of a neutral absent lane.
+    fn scc_data_value(&mut self,scc:Value)->Result<V,Why> {
+        let &(m,any)=self.x.st.scc_data.get(&scc).ok_or(LANE_MASK)?;
+        self.reduce_scc_mask(scc,m,any)
+    }
+
+    fn reduce_scc_mask(&mut self,scc:Value,m:Bool,any:bool)->Result<V,Why> {
         // (not for a console wave cut into host waves that do not exchange)
         if !self.console_lanes || self.local || self.exchange.is_none() && self.halves.is_some() {
             return Err(LANE_MASK);
@@ -279,7 +292,7 @@ impl<'a> Lower<'a> {
             return Err("a lane mask exchanged where not every lane runs");
         }
         let bit=self.boolean(m,at)?;
-        Ok(self.reduce_wave_predicate(at,bit,true,split))
+        Ok(self.reduce_wave_predicate(at,bit,any,split))
     }
 
     /// One reduction implementation for SCC-as-data and wave-wide

@@ -709,3 +709,11 @@ impl HalfSaturation {
         clamp_integer(e,result,signed,16)
     }
 }
+
+
+/// Convert two complete i32/u32 words to saturated 16-bit components.
+fn pack_sat16<E:Scalar32Emitter>(e:&mut E,a:E::Word,b:E::Word,signed:bool)->E::Word {
+    let a=clamp_integer(e,a,signed,16);
+    let b=clamp_integer(e,b,signed,16);
+    pack_scalar16(e,false,false,a,b)
+}
