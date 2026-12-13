@@ -18,6 +18,25 @@ impl<'a> Lower<'a> {
             let d=if arity==3 {Some(s(self,2)?)}else{None};
             return Ok(recipe.emit(&mut Scalar32Dxil {module:&mut self.s.m,block:c},a,b,d));
         }
+        if let Some(recipe)=PixelRecipe::decode(opcode) {
+            let Fields::Valu(v)=&inst.fields else {unreachable!()};
+            if v.clamp||v.omod!=0||v.opsel!=0||v.abs!=0||v.neg!=0||v.sdwa.is_some()||v.dpp.is_some() {
+                return Err("modifiers on packed pixel integer operation");
+            }
+            let (a,b,d)=(s(self,0)?,s(self,1)?,s(self,2)?);
+            return Ok(recipe.emit(&mut Scalar32Dxil{module:&mut self.s.m,block:c},a,b,d));
+        }
+        if let Some(recipe)=PackedDot::decode(opcode) {
+            let Fields::Valu(v)=&inst.fields else {unreachable!()};
+            // Only the default packed selection, without negation or
+            // CLAMP. Keep other forms explicitly unsupported.
+            if v.clamp||v.omod!=0||v.opsel!=0||v.opsel_hi!=7||v.abs!=0||v.neg!=0||v.neg_hi!=0
+                ||v.sdwa.is_some()||v.dpp.is_some() {
+                return Err("modifiers on a packed integer dot product");
+            }
+            let (a,b,d)=(s(self,0)?,s(self,1)?,s(self,2)?);
+            return Ok(recipe.emit(&mut Scalar32Dxil{module:&mut self.s.m,block:c},a,b,d));
+        }
         let k = |l: &mut Self, x: u32| l.s.m.i32(x);
         let m31 = |l: &mut Self, x: V| {
             let k31 = l.s.m.i32(31);
@@ -72,10 +91,12 @@ impl<'a> Lower<'a> {
                 let f = self.fsrc(inst, 0)?;
                 let (b, d) = (s(self, 1)?, s(self, 2)?);
                 let f = self.unary(26, f);
-                let (zero, max) = (self.s.m.f32(0), self.s.m.f32(255.0f32.to_bits()));
-                let f = self.binary(35, f, zero);
-                let f = self.binary(36, f, max);
-                let x = self.s.m.cast(c, Cast::FpToUi, f, self.s.t.i32);
+                // NaNs and infinities must not reach an undefined
+                // LLVM float-to-integer cast.
+                let bits=self.as_int(f);
+                let mut e=Scalar32Dxil{module:&mut self.s.m,block:c};
+                let x=f32_to_int_word(&mut e,bits,true);
+                let x=clamp_integer(&mut e,x,false,8);
                 let (three, k3) = (k(self, 3), k(self, 3));
                 let sh = self.s.m.bin(c, Bin::And, b, three);
                 let sh = self.s.m.bin(c, Bin::Shl, sh, k3);

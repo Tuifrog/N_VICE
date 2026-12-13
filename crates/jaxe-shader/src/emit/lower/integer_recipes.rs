@@ -717,3 +717,102 @@ fn pack_sat16<E:Scalar32Emitter>(e:&mut E,a:E::Word,b:E::Word,signed:bool)->E::W
     let b=clamp_integer(e,b,signed,16);
     pack_scalar16(e,false,false,a,b)
 }
+
+
+/// Packed integer image and compute instructions.
+#[derive(Clone,Copy)]
+enum PixelRecipe { Sad{bits:u32,high:bool,masked:bool}, AverageBytes }
+impl PixelRecipe {
+    fn decode(op:Operation)->Option<Self> {
+        Some(match op {
+            Operation::VSadU8=>Self::Sad{bits:8,high:false,masked:false},
+            Operation::VSadHiU8=>Self::Sad{bits:8,high:true,masked:false},
+            Operation::VSadU16=>Self::Sad{bits:16,high:false,masked:false},
+            Operation::VSadU32=>Self::Sad{bits:32,high:false,masked:false},
+            Operation::VMsadU8=>Self::Sad{bits:8,high:false,masked:true},
+            Operation::VLerpU8=>Self::AverageBytes,
+            _=>return None,
+        })
+    }
+    fn emit<E:Scalar32Emitter>(self,e:&mut E,a:E::Word,b:E::Word,d:E::Word)->E::Word {
+        let zero=e.word(0);
+        match self {
+            Self::Sad{bits,high,masked}=>{
+                let mut sum=zero;
+                for i in 0..32/bits {
+                    let x=packed_component(e,a,i,bits,false);
+                    let y=packed_component(e,b,i,bits,false);
+                    let gt=e.cmp(pred::IUGT,x,y);
+                    let xy=e.bin(Bin::Sub,x,y);
+                    let yx=e.bin(Bin::Sub,y,x);
+                    let diff=e.select(gt,xy,yx);
+                    let diff=if masked {
+                        let absent=e.cmp(pred::EQ,y,zero);
+                        e.select(absent,zero,diff)
+                    }else{diff};
+                    sum=e.bin(Bin::Add,sum,diff);
+                }
+                if high {let shift=e.word(16);sum=e.bin(Bin::Shl,sum,shift);}
+                e.bin(Bin::Add,d,sum)
+            }
+            Self::AverageBytes=>{
+                let one=e.word(1);
+                let mut result=zero;
+                for i in 0..4 {
+                    let x=packed_component(e,a,i,8,false);
+                    let y=packed_component(e,b,i,8,false);
+                    let rounding=packed_component(e,d,i,8,false);
+                    let rounding=e.bin(Bin::And,rounding,one);
+                    let sum=e.bin(Bin::Add,x,y);
+                    let sum=e.bin(Bin::Add,sum,rounding);
+                    let average=e.bin(Bin::LShr,sum,one);
+                    let shift=e.word(8*i);
+                    let part=e.bin(Bin::Shl,average,shift);
+                    result=e.bin(Bin::Or,result,part);
+                }
+                result
+            }
+        }
+    }
+}
+
+fn packed_component<E:Scalar32Emitter>(e:&mut E,x:E::Word,index:u32,bits:u32,signed:bool)->E::Word {
+    if bits==32 {return x;}
+    let shift=e.word(index*bits);
+    let x=e.bin(Bin::LShr,x,shift);
+    if signed {
+        let shift=e.word(32-bits);
+        let x=e.bin(Bin::Shl,x,shift);
+        e.bin(Bin::AShr,x,shift)
+    }else{
+        let mask=e.word((1u32<<bits)-1);
+        e.bin(Bin::And,x,mask)
+    }
+}
+
+/// Non-clamping integer dot products: modular i32 accumulation.
+#[derive(Clone,Copy)]
+struct PackedDot {bits:u32,signed:bool}
+impl PackedDot {
+    fn decode(op:Operation)->Option<Self> {
+        let (bits,signed)=match op {
+            Operation::VDot2I32I16=>(16,true),
+            Operation::VDot2U32U16=>(16,false),
+            Operation::VDot4I32I8=>(8,true),
+            Operation::VDot4U32U8=>(8,false),
+            Operation::VDot8U32U4=>(4,false),
+            _=>return None,
+        };
+        Some(Self{bits,signed})
+    }
+    fn emit<E:Scalar32Emitter>(self,e:&mut E,a:E::Word,b:E::Word,acc:E::Word)->E::Word {
+        let mut result=acc;
+        for i in 0..32/self.bits {
+            let x=packed_component(e,a,i,self.bits,self.signed);
+            let y=packed_component(e,b,i,self.bits,self.signed);
+            let product=e.bin(Bin::Mul,x,y);
+            result=e.bin(Bin::Add,result,product);
+        }
+        result
+    }
+}

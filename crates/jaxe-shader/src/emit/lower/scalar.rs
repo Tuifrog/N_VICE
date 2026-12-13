@@ -1510,6 +1510,47 @@ mod nte2_scalar_production_tests {
     }
 
     #[test]
+    fn packed_pixel_and_dot_recipes_match_reference() {
+        let mut seed=0x6a09e667u32;
+        for _ in 0..65536 {
+            seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let a=seed;
+            seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let b=seed;
+            let d=a.rotate_left(11)^b;
+            for bits in [8u32,16,32] {
+                for (high,masked) in [(false,false),(true,false),(false,true)] {
+                    if bits!=8&&(high||masked){continue;}
+                    let mask=if bits==32{u32::MAX}else{(1u32<<bits)-1};
+                    let mut sum=0u32;
+                    for i in 0..32/bits {
+                        let x=(a>>(i*bits))&mask;
+                        let y=(b>>(i*bits))&mask;
+                        if !masked||y!=0 {sum=sum.wrapping_add(x.abs_diff(y));}
+                    }
+                    let expected=d.wrapping_add(if high{sum<<16}else{sum});
+                    assert_eq!(PixelRecipe::Sad{bits,high,masked}.emit(&mut Cpu,a,b,d),expected);
+                }
+            }
+            let mut avg=0u32;
+            for i in 0..4 {
+                let shift=i*8;
+                avg|=((((a>>shift)&255)+((b>>shift)&255)+((d>>shift)&1))/2)<<shift;
+            }
+            assert_eq!(PixelRecipe::AverageBytes.emit(&mut Cpu,a,b,d),avg);
+            for bits in [4u32,8,16] {for signed in [false,true] {
+                let field=|x:u32,i:u32| {
+                    let n=(x>>(i*bits))&((1u32<<bits)-1);
+                    if signed {(((n<<(32-bits))as i32)>>(32-bits)) as i64}else{i64::from(n)}
+                };
+                let mut sum=i64::from(d);
+                for i in 0..32/bits {sum+=field(a,i)*field(b,i);}
+                assert_eq!(PackedDot{bits,signed}.emit(&mut Cpu,a,b,d),sum as u32);
+            }}
+        }
+    }
+
+    #[test]
     fn operations_outside_word_local_recipe() {
         for name in ["s_addc_u32","s_cselect_b32","s_mov_b64","s_and_saveexec_b64","s_barrier","v_add_u32"] {
             assert!(Scalar32Op::decode(Operation::from_mnemonic(name)).is_none());
