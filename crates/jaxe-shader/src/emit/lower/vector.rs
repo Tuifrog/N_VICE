@@ -389,6 +389,42 @@ impl<'a> Lower<'a> {
                 self.write(inst, Reg::V(reg), x, guard);
                 Ok(())
             }
+            Operation::VAddNcI32 | Operation::VSubNcI32 => {
+                if v.abs!=0||v.neg!=0||v.omod!=0||v.opsel!=0||v.sdwa.is_some()||v.dpp.is_some() {
+                    return Err("modifiers on signed integer arithmetic");
+                }
+                let (a,b)=(s(self,0)?,s(self,1)?);
+                let r=signed_add_sub_word(&mut Scalar32Dxil{module:&mut self.s.m,block:c},a,b,
+                    opcode==Operation::VSubNcI32,v.clamp);
+                let Some(Operand::Vector{reg,..})=v.dst else{return Err("signed vector destination");};
+                self.write(inst,Reg::V(reg),r,guard);
+                Ok(())
+            }
+            Operation::VMadU32U16 | Operation::VMadI32I16 => {
+                if v.abs!=0||v.neg!=0||v.omod!=0||v.clamp||v.opsel!=0||v.sdwa.is_some()||v.dpp.is_some() {
+                    return Err("modifiers on mixed integer MAD");
+                }
+                let (a,b,d)=(s(self,0)?,s(self,1)?,s(self,2)?);
+                let k=self.s.m.i32(16);
+                let a=self.s.m.bin(c,Bin::Shl,a,k);
+                let b=self.s.m.bin(c,Bin::Shl,b,k);
+                let shift=if opcode==Operation::VMadI32I16{Bin::AShr}else{Bin::LShr};
+                let a=self.s.m.bin(c,shift,a,k);
+                let b=self.s.m.bin(c,shift,b,k);
+                let p=self.s.m.bin(c,Bin::Mul,a,b);
+                let r=self.s.m.bin(c,Bin::Add,p,d);
+                int(self,r)
+            }
+            Operation::VCvtPknormI16F16 | Operation::VCvtPknormU16F16 => {
+                if v.clamp||v.omod!=0||v.sdwa.is_some()||v.dpp.is_some()||v.opsel&!3!=0 {
+                    return Err("output modifiers on packed normalization");
+                }
+                let signed=opcode==Operation::VCvtPknormI16F16;
+                let a=self.cvt_norm16_source(inst,0,signed)?;
+                let b=self.cvt_norm16_source(inst,1,signed)?;
+                let r=pack_scalar16(&mut Scalar32Dxil{module:&mut self.s.m,block:c},false,false,a,b);
+                int(self,r)
+            }
             Operation::VCvtPkrtzF16F32 => {
                 let (a, bb) = (f(self, 0)?, f(self, 1)?);
                 // (toward zero whatever MODE says)

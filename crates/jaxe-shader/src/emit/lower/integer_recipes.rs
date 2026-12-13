@@ -634,3 +634,78 @@ fn relative_write_word<E:Scalar32Emitter>(e:&mut E,old:E::Word,si:E::Word,di:E::
     if let (Some(offset),Some(other))=(source_offset,other) {value=indexed_word(e,si,offset,other,value);}
     value
 }
+
+
+/// Narrow an integer into the requested domain without using a
+/// floating-point clamp. Signed values are compared as signed i32.
+fn clamp_integer<E:Scalar32Emitter>(e:&mut E,x:E::Word,signed:bool,width:u32)->E::Word {
+    debug_assert!(width>0&&width<32);
+    let limit=e.word(if signed{(1u32<<(width-1))-1}else{(1u32<<width)-1});
+    let above=e.cmp(if signed{pred::SGT}else{pred::IUGT},x,limit);
+    let x=e.select(above,limit,x);
+    if signed {
+        let min=e.word(0u32.wrapping_sub(1u32<<(width-1)));
+        let below=e.cmp(pred::SLT,x,min);
+        e.select(below,min,x)
+    }else{x}
+}
+
+/// The scalar and vector signed arithmetic share the same overflow
+/// predicate. VALU CLAMP selects the signed endpoint only on overflow.
+fn signed_add_sub_word<E:Scalar32Emitter>(e:&mut E,a:E::Word,b:E::Word,sub:bool,saturate:bool)->E::Word {
+    let op=if sub{Scalar32Op::Sub(true)}else{Scalar32Op::Add(true)};
+    let (r,overflow)=op.emit(e,a,Some(b),saturate);
+    if let Some(overflow)=overflow {
+        let zero=e.word(0);
+        let negative=e.cmp(pred::SLT,a,zero);
+        let min=e.word(i32::MIN as u32);let max=e.word(i32::MAX as u32);
+        let bound=e.select(negative,min,max);
+        e.select(overflow,bound,r)
+    }else{r}
+}
+
+#[derive(Clone,Copy)]
+enum HalfSaturation { Add(bool), Sub(bool), Mul, Mad(bool) }
+impl HalfSaturation {
+    fn decode(op:Operation)->Option<Self> {
+        Some(match op {
+            Operation::VAddNcI16|Operation::VPkAddI16=>Self::Add(true),
+            Operation::VAddNcU16|Operation::VPkAddU16=>Self::Add(false),
+            Operation::VSubNcI16|Operation::VPkSubI16=>Self::Sub(true),
+            Operation::VSubNcU16|Operation::VPkSubU16=>Self::Sub(false),
+            Operation::VMulLoU16=>Self::Mul,
+            Operation::VMadI16|Operation::VPkMadI16=>Self::Mad(true),
+            Operation::VMadU16|Operation::VPkMadU16=>Self::Mad(false),
+            _=>return None,
+        })
+    }
+    fn emit<E:Scalar32Emitter>(self,e:&mut E,a:E::Word,b:E::Word,c:Option<E::Word>)->E::Word {
+        let signed=matches!(self,Self::Add(true)|Self::Sub(true)|Self::Mad(true));
+        let extend=|e:&mut E,x| {
+            if signed {
+                let k=e.word(16);
+                let x=e.bin(Bin::Shl,x,k);
+                e.bin(Bin::AShr,x,k)
+            }else{x}
+        };
+        let a=extend(e,a);let b=extend(e,b);
+        let result=match self {
+            Self::Add(_)=>e.bin(Bin::Add,a,b),
+            Self::Sub(true)=>e.bin(Bin::Sub,a,b),
+            Self::Sub(false)=>{
+                let r=e.bin(Bin::Sub,a,b);
+                let borrow=e.cmp(pred::IULT,a,b);
+                let zero=e.word(0);
+                e.select(borrow,zero,r)
+            }
+            Self::Mul=>e.bin(Bin::Mul,a,b),
+            Self::Mad(_)=>{
+                // u16*u16+u16 fits u32; signed half MAD fits i32.
+                let p=e.bin(Bin::Mul,a,b);
+                let c=extend(e,c.expect("half MAD source"));
+                e.bin(Bin::Add,p,c)
+            }
+        };
+        clamp_integer(e,result,signed,16)
+    }
+}

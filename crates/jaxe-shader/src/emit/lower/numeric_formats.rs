@@ -223,7 +223,6 @@ impl<'a> Lower<'a> {
             unreachable!()
         };
         let c = self.cur;
-        let i32t = self.s.t.i32;
         let f32t = self.s.t.f32;
         if matches!(opcode,Operation::VFrexpMantF16|Operation::VFrexpExpI16F16) {
             if v.clamp||v.omod!=0 {return Err("output modifiers on half frexp");}
@@ -290,41 +289,35 @@ impl<'a> Lower<'a> {
             if v.clamp || v.omod != 0 {
                 return Err("modifiers on a 16-bit integer operation");
             }
-            // Toward zero, saturating at the 16-bit range (infinities
-            // included); NaN gives 0. Clamped in f32 first, where every
-            // f16 is exact, so the conversion never leaves i32's range
-            // (upstream PR #384's arithmetic; the source's abs and neg
-            // modifiers are applied by `half_fsrc`, as before).
-            let a = self.half_fsrc(inst, 0)?;
-            let (lo, hi) = if opcode == Operation::VCvtU16F16 {
-                (0.0f32, 65535.0f32)
-            } else {
-                (-32768.0, 32767.0)
-            };
-            let (lo, hi) = (self.s.m.f32(lo.to_bits()), self.s.m.f32(hi.to_bits()));
-            let t = self.binary(35, a, lo);
-            let t = self.binary(36, t, hi);
-            let r = self.s.m.cast(c, Cast::FpToSi, t, i32t);
-            let nan = self.s.m.cmp(c, pred::UNO, a, a);
-            let z = self.s.m.i32(0);
-            let r = self.s.m.select(c, nan, z, r);
+            // Every half is representable in f32. Reuse the exact
+            // saturating 32-bit conversion, then clamp the integer range.
+            let a=self.half_fsrc(inst,0)?;
+            let bits=self.as_int(a);
+            let signed=opcode==Operation::VCvtI16F16;
+            let mut e=Scalar32Dxil{module:&mut self.s.m,block:c};
+            let r=f32_to_int_word(&mut e,bits,!signed);
+            let r=clamp_integer(&mut e,r,signed,16);
             return self.write_half(inst, r, guard);
         }
         if matches!(opcode, Operation::VCvtNormI16F16 | Operation::VCvtNormU16F16) {
             if v.clamp || v.omod != 0 {
                 return Err("modifiers on a 16-bit integer operation");
             }
-            let r = self.cvt_norm16(inst, opcode == Operation::VCvtNormI16F16)?;
+            let r = self.cvt_norm16_source(inst,0,opcode == Operation::VCvtNormI16F16)?;
             return self.write_half(inst, r, guard);
         }
-        // 16-bit integers: computed on the low halves, the low 16 bits kept.
-        if v.clamp || v.omod != 0 || v.abs != 0 || v.neg != 0 {
+        // 16-bit integers: computed on the selected halves; optional
+        // CLAMP is in the integer domain, not a floating-point modifier.
+        if v.omod != 0 || v.abs != 0 || v.neg != 0 {
             return Err("modifiers on a 16-bit integer operation");
         }
         let (recipe,arity)=HalfIntOp::decode(opcode).ok_or("a 16-bit integer operation")?;
         let (a,b)=(self.half_src(inst,0)?,self.half_src(inst,1)?);
         let third=if arity==3 {Some(self.half_src(inst,2)?)}else{None};
-        let r=recipe.emit(&mut Scalar32Dxil {module:&mut self.s.m,block:c},a,b,third);
+        let mut e=Scalar32Dxil{module:&mut self.s.m,block:c};
+        let r=if v.clamp {
+            HalfSaturation::decode(opcode).ok_or("clamp on a non-saturating half operation")?.emit(&mut e,a,b,third)
+        }else{recipe.emit(&mut e,a,b,third)};
         self.write_half(inst, r, guard)
     }
 
@@ -334,18 +327,18 @@ impl<'a> Lower<'a> {
     /// Worked on the f16's bits in integers, because in f32 the product
     /// (up to 26 significant bits) would round before the rounding to an
     /// integer.
-    fn cvt_norm16(&mut self, inst: &Inst, signed: bool) -> Result<V, Why> {
+    fn cvt_norm16_source(&mut self, inst: &Inst, source:usize,signed: bool) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
         let c = self.cur;
         let k = |l: &mut Self, x: u32| l.s.m.i32(x);
-        let mut h = self.half_src(inst, 0)?;
-        if v.abs & 1 != 0 {
+        let mut h = self.half_src(inst,source)?;
+        if v.abs >> source & 1 != 0 {
             let m = k(self, 0x7FFF);
             h = self.s.m.bin(c, Bin::And, h, m);
         }
-        if v.neg & 1 != 0 {
+        if v.neg >> source & 1 != 0 {
             let m = k(self, 0x8000);
             h = self.s.m.bin(c, Bin::Xor, h, m);
         }
@@ -390,7 +383,7 @@ impl<'a> Lower<'a> {
         let n=if let Some((_,n,_))=float_recipe {n}
             else if let Some((_,n))=int_recipe {n}
             else {return Err("a packed 16-bit operation");};
-        if v.omod != 0 || !float && (v.clamp || v.neg != 0 || v.neg_hi != 0) {
+        if v.omod != 0 || !float && (v.neg != 0 || v.neg_hi != 0) {
             return Err("modifiers on a packed integer operation");
         }
         let c = self.cur;
@@ -446,7 +439,10 @@ impl<'a> Lower<'a> {
                 self.f16_narrow(f)
             } else {
                 let (recipe,_)=int_recipe.expect("packed integer recipe");
-                recipe.emit(&mut Scalar32Dxil {module:&mut self.s.m,block:c},a,b,xs[2])
+                let mut e=Scalar32Dxil{module:&mut self.s.m,block:c};
+                if v.clamp {
+                    HalfSaturation::decode(opcode).ok_or("clamp on a non-saturating packed operation")?.emit(&mut e,a,b,xs[2])
+                }else{recipe.emit(&mut e,a,b,xs[2])}
             };
             let mask=self.s.m.i32(0xffff);
             halves[half]=Some(self.s.m.bin(c,Bin::And,r,mask));

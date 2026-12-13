@@ -273,22 +273,36 @@ impl<'a> Lower<'a> {
             Some(b) if b == self.cur_ir => self.cur,
             Some(b) => self.tail[b].ok_or("a lane mask written after its use")?,
         };
-        let bit = self.boolean(m, at)?;
-        let (i1t, i32t) = (self.s.t.i1, self.s.t.i32);
-        let some = self.s.op(at, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[bit]);
-        self.s.flags |= flags::WAVE_OPS;
-        if !self.exchange.as_ref().is_some_and(|e| !e.1) {
-            return Ok(some);
-        }
-        if !made.is_none_or(|b| self.all_lanes(b)) {
+        let split=self.exchange.as_ref().is_some_and(|e|!e.1);
+        if split && !made.is_none_or(|b| self.all_lanes(b)) {
             need(made.unwrap_or(0));
             return Err("a lane mask exchanged where not every lane runs");
         }
-        let some = self.s.m.cast(at, Cast::ZExt, some, i32t);
-        let (lo, hi) = self.exchange_halves(at, some);
-        let both = self.s.m.bin(at, Bin::Or, lo, hi);
-        let z = self.s.m.i32(0);
-        Ok(self.s.m.cmp(at, pred::NE, both, z))
+        let bit=self.boolean(m,at)?;
+        Ok(self.reduce_wave_predicate(at,bit,true,split))
+    }
+
+    /// One reduction implementation for SCC-as-data and wave-wide
+    /// branches. The caller proves whether LDS exchange is safe.
+    fn reduce_wave_predicate(&mut self,at:usize,bit:V,any:bool,split:bool)->V {
+        self.s.flags|=flags::WAVE_OPS;
+        let i1t=self.s.t.i1;
+        if !split {
+            let (name,code)=if any {("waveAnyTrue",113)}else{("waveAllTrue",114)};
+            return self.s.op(at,name,Attr::NoUnwind,i1t,code,&[bit]);
+        }
+        // Each half reports whether it has a witness. For ALL, report
+        // a counterexample so an absent half is neutral for both forms.
+        let witness=if any{bit}else{
+            let t=self.s.m.bool(true);
+            self.s.m.bin(at,Bin::Xor,bit,t)
+        };
+        let some=self.s.op(at,"waveAnyTrue",Attr::NoUnwind,i1t,113,&[witness]);
+        let word=self.s.m.cast(at,Cast::ZExt,some,self.s.t.i32);
+        let (lo,hi)=self.exchange_halves(at,word);
+        let both=self.s.m.bin(at,Bin::Or,lo,hi);
+        let zero=self.s.m.i32(0);
+        self.s.m.cmp(at,if any{pred::NE}else{pred::EQ},both,zero)
     }
 
     fn wave_wide(&mut self, b: usize, when: Bool) -> Result<V, Why> {
@@ -300,10 +314,7 @@ impl<'a> Lower<'a> {
             // the lanes here, and "every lane's bit is clear" is true of the others anyway.
             let c = self.cur;
             let mine = self.boolean(when, c)?;
-            let i1t = self.s.t.i1;
-            self.s.flags |= flags::WAVE_OPS;
-            let (name, code) = if any { ("waveAnyTrue", 113) } else { ("waveAllTrue", 114) };
-            return Ok(self.s.op(c, name, Attr::NoUnwind, i1t, code, &[mine]));
+            return Ok(self.reduce_wave_predicate(c,mine,any,false));
         }
         if self.local || !self.exchange.as_ref().is_some_and(|e| !e.1) {
             return Err(WHY);
@@ -314,24 +325,7 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let mine = self.boolean(when, c)?;
-        // what the halves exchange is "some lane speaks against" either way (for `any`:
-        // some lane's `when` holds; else: some lane's does not), so a half with no lane says
-        // nothing
-        let set = if any {
-            mine
-        } else {
-            let t = self.s.m.bool(true);
-            self.s.m.bin(c, Bin::Xor, mine, t)
-        };
-        let (i1t, i32t) = (self.s.t.i1, self.s.t.i32);
-        let some = self.s.op(c, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[set]);
-        self.s.flags |= flags::WAVE_OPS;
-        let some = self.s.m.cast(c, Cast::ZExt, some, i32t);
-        let (lo, hi) = self.exchange_halves(c, some);
-        let c = self.cur;
-        let both = self.s.m.bin(c, Bin::Or, lo, hi);
-        let z = self.s.m.i32(0);
-        Ok(self.s.m.cmp(c, if any { pred::NE } else { pred::EQ }, both, z))
+        Ok(self.reduce_wave_predicate(c,mine,any,true))
     }
 
     /// Whether every lane runs IR block `b` (always true without `exchange`).

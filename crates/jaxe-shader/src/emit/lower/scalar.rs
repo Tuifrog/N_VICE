@@ -518,7 +518,8 @@ impl<'a> Lower<'a> {
     fn scalar_condition_value(&mut self,v:Value)->Result<V,Why> {
         match self.get(v) {
             Ok(Val::Bit(x))=>Ok(x),
-            Err(_) if self.def_block.get(&v)==Some(&self.cur_ir)
+            Err(_) if self.mask_data==MaskData::Console
+                && self.def_block.get(&v)==Some(&self.cur_ir)
                 && self.x.st.scc_some.contains_key(&v) => {
                 let x=self.scc_some(v)?;
                 self.set(Some(v),Val::Bit(x));
@@ -1458,6 +1459,38 @@ mod nte2_scalar_production_tests {
                 }
             }}
         }}
+    }
+
+    #[test]
+    fn integer_saturation_matches_native_and_widened_reference() {
+        let edges=[0u32,1,32767,32768,65535,0x7fffffff,0x80000000,u32::MAX];
+        for a in edges {for b in edges {
+            assert_eq!(signed_add_sub_word(&mut Cpu,a,b,false,true),(a as i32).saturating_add(b as i32) as u32);
+            assert_eq!(signed_add_sub_word(&mut Cpu,a,b,true,true),(a as i32).saturating_sub(b as i32) as u32);
+            assert_eq!(signed_add_sub_word(&mut Cpu,a,b,false,false),a.wrapping_add(b));
+            assert_eq!(signed_add_sub_word(&mut Cpu,a,b,true,false),a.wrapping_sub(b));
+        }}
+        let mut seed=0x6a09e667u32;
+        for a in 0..=65535u32 {
+            seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let b=seed&65535;let c=seed>>16;
+            for signed in [false,true] {
+                let convert=|x:u32|if signed {i64::from(x as i16)}else{i64::from(x)};
+                let (x,y,z)=(convert(a),convert(b),convert(c));
+                let (lo,hi)=if signed {(-32768,32767)}else{(0,65535)};
+                for (op,expect) in [
+                    (HalfSaturation::Add(signed),x+y),
+                    (HalfSaturation::Sub(signed),x-y),
+                    (HalfSaturation::Mad(signed),x*y+z),
+                ] {
+                    let actual=op.emit(&mut Cpu,a,b,Some(c));
+                    assert_eq!(actual&65535,expect.clamp(lo,hi) as u32&65535);
+                }
+            }
+            assert_eq!(HalfSaturation::Mul.emit(&mut Cpu,a,b,None),a.wrapping_mul(b).min(65535));
+            assert_eq!(clamp_integer(&mut Cpu,seed,true,16),((seed as i32).clamp(-32768,32767)) as u32);
+            assert_eq!(clamp_integer(&mut Cpu,seed,false,16),seed.min(65535));
+        }
     }
 
     #[test]

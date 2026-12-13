@@ -290,6 +290,33 @@ fn resolve_scalar_relative_moves(
                 fact=imm.map_or(M0Fact::Unknown,|value|M0Fact::Exact(i32::from(value as i16) as u32));
                 continue;
             }
+            if matches!(op,Operation::SBfeU32|Operation::SBfmB32) {
+                fact=match src.as_slice() {
+                    [a,b] if op==Operation::SBfeU32=>{
+                        if let Some(control)=constant(b) {
+                            let offset=control&31;
+                            let width=(control>>16)&127;
+                            let mask=if width>=32 {u32::MAX}else{(1u32<<width)-1};
+                            let extract=|value:u32|(value>>offset)&mask;
+                            match a {
+                                Operand::Scalar{code:M0,..}=>match fact {
+                                    M0Fact::Exact(x)=>M0Fact::Exact(extract(x)),
+                                    M0Fact::Bits(x)=>M0Fact::Bits(extract(x)),
+                                    M0Fact::Unknown=>M0Fact::Bits(extract(u32::MAX)),
+                                },
+                                _=>constant(a).map_or(M0Fact::Bits(extract(u32::MAX)),|x|M0Fact::Exact(extract(x))),
+                            }
+                        }else{M0Fact::Unknown}
+                    }
+                    [a,b]=>match (constant(a),constant(b)) {
+                        (Some(width),Some(offset))=>M0Fact::Exact(((1u32<<(width&31))-1)<<(offset&31)),
+                        _=>M0Fact::Unknown,
+                    },
+                    _=>M0Fact::Unknown,
+                };
+                if matches!(fact,M0Fact::Bits(0)){fact=M0Fact::Exact(0);}
+                continue;
+            }
             if matches!(op,Operation::SAndB32|Operation::SOrB32|Operation::SXorB32|Operation::SLshlB32|Operation::SLshrB32) {
                 let operand_fact=|o:&Operand|match *o {
                     Operand::Scalar{code:M0,..}=>fact,
