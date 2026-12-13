@@ -434,6 +434,20 @@ impl<'a> Lower<'a> {
                         self.vals.insert(arg, val);
                     }
                 }
+                // A materialized vote is still a guest wave-wide value.
+                // It must not bypass the existing per-lane edge check
+                // just because a direct scalar use already cached it.
+                if bit && read && self.mask_data==MaskData::Console
+                    && (st.scc_data.contains_key(&arg)||st.scc_some.contains_key(&arg))
+                {
+                    let per_lane=!st.wide.contains(&q)
+                        && matches!(st.exits[q],LaneExit::Branch{when,..}
+                            if !st.bools.support(when).iter().all(|a|matches!(a,Atom::Uniform(_))));
+                    if per_lane {
+                        for &other in p.blocks[b].preds.iter().filter(|&&o|o!=q){need(other);}
+                        return Err(Stop::Retry(phi.value,LANE_MASK));
+                    }
+                }
                 let x = match (self.vals.get(&arg).copied(), bit) {
                     (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => x,
                     (Some(Val::Missing(_)) | None, false)
@@ -454,30 +468,19 @@ impl<'a> Lower<'a> {
                             Err(why) => return Err(Stop::Retry(phi.value, why)),
                         }
                     }
-                    // SCC of a mask operation ("some lane is left") joined with a scalar test:
-                    // the compiler branches around code that sets SCC and tests SCC after it,
-                    // the skip bringing "no lane" along. As data it is "some lane of the wave
-                    // has the bit" - right only if the wave took that skip together, as the
-                    // console does: a lane that skipped alone would bring "some lane" where the
-                    // console has the skipped code's SCC. So the branch must be one the wave
-                    // takes together; else its region is named for `emit`'s retry to widen it.
-                    (Some(Val::Missing(_)) | None, true)
-                        if read
-                            && self.mask_data == MaskData::Console
-                            && st.scc_some.contains_key(&arg) =>
+                    // A proven neutral-lane SCC can be ANY or ALL.
+                    // The old ANY-only path remains for the previously
+                    // accepted cases; ALL never uses that assumption.
+                    (Some(Val::Missing(_)) | None,true)
+                        if read && self.mask_data==MaskData::Console
+                            && (st.scc_data.contains_key(&arg)||st.scc_some.contains_key(&arg)) =>
                     {
-                        let per_lane = !st.wide.contains(&q)
-                            && matches!(st.exits[q], LaneExit::Branch { when, .. }
-                                if !st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))));
-                        if per_lane {
-                            for &other in p.blocks[b].preds.iter().filter(|&&o| o != q) {
-                                need(other);
-                            }
-                            return Err(Stop::Retry(phi.value, LANE_MASK));
-                        }
-                        match self.scc_some(arg) {
-                            Ok(x) => x,
-                            Err(why) => return Err(Stop::Retry(phi.value, why)),
+                        let result=if st.scc_data.contains_key(&arg){
+                            self.scc_data_value(arg)
+                        }else{self.scc_some(arg)};
+                        match result {
+                            Ok(x)=>x,
+                            Err(why)=>return Err(Stop::Retry(phi.value,why)),
                         }
                     }
                     (Some(Val::Bit(_)), false) if read => {

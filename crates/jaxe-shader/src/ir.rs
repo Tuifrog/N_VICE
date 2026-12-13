@@ -228,8 +228,74 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
 }
 
 /// M0 is either a known number or a set of bits which may be set.
-#[derive(Clone,Copy)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum M0Fact { Unknown, Exact(u32), Bits(u32) }
+
+impl M0Fact {
+    fn bits(self)->u32 {
+        match self { Self::Exact(x)|Self::Bits(x)=>x,Self::Unknown=>u32::MAX }
+    }
+
+    fn from_bits(bits:u32)->Self {
+        if bits==0 {Self::Exact(0)}else if bits==u32::MAX {Self::Unknown}else{Self::Bits(bits)}
+    }
+
+    // An unsigned upper bound is not a sparse bit mask: every lower
+    // bit can be set. The zero maximum needs no shift by 32.
+    fn upper(max:u32)->Self {
+        Self::from_bits(u32::MAX.checked_shr(max.leading_zeros()).unwrap_or(0))
+    }
+
+    fn merge(self,other:Self)->Self {
+        if self==other {self}else{Self::from_bits(self.bits()|other.bits())}
+    }
+
+    fn unary(self,op:Operation)->Self {
+        match (op,self) {
+            (Operation::SBrevB32,Self::Exact(x))=>Self::Exact(x.reverse_bits()),
+            (Operation::SBrevB32,x)=>Self::from_bits(x.bits().reverse_bits()),
+            (Operation::SNotB32,Self::Exact(x))=>Self::Exact(!x),
+            (Operation::SBcnt1I32B32,Self::Exact(x))=>Self::Exact(x.count_ones()),
+            (Operation::SBcnt0I32B32,Self::Exact(x))=>Self::Exact(x.count_zeros()),
+            (Operation::SBcnt1I32B32,x)=>Self::upper(x.bits().count_ones()),
+            (Operation::SBcnt0I32B32,_)=>Self::upper(32),
+            _=>Self::Unknown,
+        }
+    }
+
+    fn bit_update(self,index:Self,set:bool)->Self {
+        match (self,index) {
+            (Self::Exact(x),Self::Exact(i))=>{
+                let bit=1u32<<(i&31);
+                Self::Exact(if set{x|bit}else{x&!bit})
+            }
+            (x,Self::Exact(i))=>{
+                let bit=1u32<<(i&31);
+                Self::from_bits(if set{x.bits()|bit}else{x.bits()&!bit})
+            }
+            (x,_) if !set=>Self::from_bits(x.bits()),
+            (x,i)=>{
+                let mut bits=x.bits();
+                let possible=i.bits()&31;
+                for n in 0..32 {if n&!possible==0 {bits|=1u32<<n;}}
+                Self::from_bits(bits)
+            }
+        }
+    }
+
+    fn unsigned_min_max(self,other:Self,max:bool)->Self {
+        if let (Self::Exact(a),Self::Exact(b))=(self,other) {
+            return Self::Exact(if max{a.max(b)}else{a.min(b)});
+        }
+        if max {self.merge(other)}
+        else {
+            // A minimum is one of its two inputs AND <= both maxima.
+            let union=self.merge(other).bits();
+            let bound=Self::upper(self.bits().min(other.bits())).bits();
+            Self::from_bits(union&bound)
+        }
+    }
+}
 type RelativeBounds=std::collections::HashMap<usize,u32>;
 
 /// Resolve constant scalar-relative moves before SSA. A dynamic index is
@@ -288,6 +354,24 @@ fn resolve_scalar_relative_moves(
             }
             if op==Operation::SMovkI32 {
                 fact=imm.map_or(M0Fact::Unknown,|value|M0Fact::Exact(i32::from(value as i16) as u32));
+                continue;
+            }
+            if matches!(op,Operation::SCmovB32|Operation::SCmovkI32|Operation::SCselectB32
+                |Operation::SBrevB32|Operation::SNotB32|Operation::SBcnt0I32B32|Operation::SBcnt1I32B32
+                |Operation::SBitset0B32|Operation::SBitset1B32|Operation::SMinU32|Operation::SMaxU32) {
+                let value=|o:&Operand|match *o {
+                    Operand::Scalar{code:M0,..}=>fact,
+                    _=>constant(o).map_or(M0Fact::Unknown,M0Fact::Exact),
+                };
+                fact=match (op,src.as_slice()) {
+                    (Operation::SCmovkI32,_)=>fact.merge(imm.map_or(M0Fact::Unknown,|x|M0Fact::Exact(i32::from(x as i16) as u32))),
+                    (Operation::SCmovB32,[a])=>fact.merge(value(a)),
+                    (Operation::SCselectB32,[a,b])=>value(a).merge(value(b)),
+                    (Operation::SBitset0B32|Operation::SBitset1B32,[a])=>fact.bit_update(value(a),op==Operation::SBitset1B32),
+                    (Operation::SMinU32|Operation::SMaxU32,[a,b])=>value(a).unsigned_min_max(value(b),op==Operation::SMaxU32),
+                    (_, [a])=>value(a).unary(op),
+                    _=>M0Fact::Unknown,
+                };
                 continue;
             }
             if op==Operation::SAddU32 {
@@ -2247,6 +2331,33 @@ mod nte2_scalar_ssa_regression_tests {
                 for k in 0..width { assert!(i.read(Reg::S(6+k)).is_some(),"source"); }
             }
         }
+    }
+
+    #[test]
+    fn m0_conditional_and_bit_facts_contain_every_possible_value() {
+        fn contains(f:M0Fact,x:u32)->bool {
+            match f { M0Fact::Exact(v)=>x==v,_=>x&!f.bits()==0 }
+        }
+        for a in 0..=63u32 {for b in 0..=63u32 {
+            let f=M0Fact::from_bits(a);let g=M0Fact::from_bits(b);
+            for x in 0..=a {if x&!a!=0 {continue;}
+                assert!(contains(f.unary(Operation::SBcnt1I32B32),x.count_ones()));
+                assert!(contains(f.unary(Operation::SBrevB32),x.reverse_bits()));
+                for y in 0..=b {if y&!b!=0 {continue;}
+                    assert!(contains(f.merge(g),x));
+                    assert!(contains(f.merge(g),y));
+                    assert!(contains(f.unsigned_min_max(g,false),x.min(y)));
+                    assert!(contains(f.unsigned_min_max(g,true),x.max(y)));
+                    let bit=1u32<<(y&31);
+                    assert!(contains(f.bit_update(g,true),x|bit));
+                    assert!(contains(f.bit_update(g,false),x&!bit));
+                }
+            }
+        }}
+        assert_eq!(M0Fact::Exact(7).merge(M0Fact::Exact(7)),M0Fact::Exact(7));
+        assert_eq!(M0Fact::Exact(5).bit_update(M0Fact::Exact(32),false),M0Fact::Exact(4));
+        assert_eq!(M0Fact::Unknown.unsigned_min_max(M0Fact::Exact(15),false),M0Fact::Bits(15));
+        assert_eq!(M0Fact::Exact(0).unary(Operation::SBcnt0I32B32),M0Fact::Exact(32));
     }
 
     #[test]

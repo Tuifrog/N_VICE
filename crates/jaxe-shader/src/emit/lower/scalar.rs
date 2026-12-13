@@ -67,6 +67,10 @@ impl<'a> Lower<'a> {
                     l.i32_of(v)
                 }
                 Some(op) if h == 0 => l.operand(inst, op),
+                // Special flag operands are one-bit unsigned values.
+                // Their low word is resolved by operand(); the high word
+                // of a 64-bit consumer is always zero.
+                Some(Operand::Const(251..=253))=>Ok(l.s.m.i32(0)),
                 Some(Operand::Const(k)) => {
                     let x = crate::resource::inline(*k).ok_or("a special operand")?;
                     Ok(l.s.m.i32(if (x as i32) < 0 { u32::MAX } else { 0 }))

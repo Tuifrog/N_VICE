@@ -1446,6 +1446,7 @@ impl<'a> Lanes<'a> {
                 if self.clear_after_loop(scc) {
                     (c, None)
                 } else {
+                    if self.scc_lane.contains_key(&scc)&&!self.scc_data.contains_key(&scc){return None;}
                     let born = self.born(scc);
                     let u = self.b.atom(Atom::Uniform(scc), born);
                     (self.b.ite(u, a, c), None)
