@@ -10,8 +10,8 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 $Root = $PSScriptRoot
 $Bin = Join-Path $Root 'bin'
 $Exe = Join-Path $Bin 'N_VICE.exe'
-$OptLauncherVersion = '0.6.0-preview.28'
-$OptVersionUiRevision = '3.0-premium'
+$OptLauncherVersion = '0.6.0-preview.76.2'
+$OptVersionUiRevision = '3.2'
 $Ini = Join-Path $Root 'jaxe.ini'
 
 # The title's executable and title ID come from the game folder's own MicrosoftGame.Config, so any title
@@ -36,6 +36,28 @@ $Version = if (Test-Path "$Root\version.txt") { (Get-Content "$Root\version.txt"
 function Show-Msg($text, $buttons = 'OK', $icon = 'Information') { [Windows.Forms.MessageBox]::Show($text, 'N_VICE', $buttons, $icon) }
 
 # OPT version UI: inspect the exact runtime selected by this launcher.
+# Bound temporary storage for large executables. Keep the previous suffix
+# so a marker spanning the two chunks is still recognized.
+function Test-OptVersionMarker([string]$Path) {
+    $marker = 'JAXE_OPT_VERSION='
+    $overlap = $marker.Length - 1
+    $buffer = [byte[]]::new(32768 + $overlap)
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        $carry = 0
+        while (($n = $stream.Read($buffer, $carry, 32768)) -gt 0) {
+            $length = $carry + $n
+            $part = [Text.Encoding]::ASCII.GetString($buffer, 0, $length)
+            if ($part.Contains($marker)) { return $true }
+            $carry = [Math]::Min($overlap, $length)
+            [Array]::Copy($buffer, $length - $carry, $buffer, 0, $carry)
+        }
+        return $false
+    } finally {
+        $stream.Dispose()
+    }
+}
+
 # Never infer the core version from version.txt or the launcher's own version.
 function Get-OptRuntimeIdentity {
     $r = [pscustomobject]@{ Path = $Exe; Version = ''; Hash = ''; Status = 'Not verified'; Detail = ''; Pending = $false }
@@ -47,8 +69,7 @@ function Get-OptRuntimeIdentity {
     try {
         $r.Path = (Get-Item -LiteralPath $Exe).FullName
         $r.Hash = (Get-FileHash -LiteralPath $r.Path -Algorithm SHA256).Hash
-        $ascii = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($r.Path))
-        if (-not $ascii.Contains('JAXE_OPT_VERSION=')) {
+        if (-not (Test-OptVersionMarker $r.Path)) {
             $r.Status = 'Unknown'; $r.Detail = 'Version command marker not found (legacy or different build).'; return $r
         }
         $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -137,7 +158,7 @@ function Get-Hardware {
 
 $Defaults = [ordered]@{
     LauncherTheme = 'Ocean Drive'; GameDir = ''; Profile = 'Auto'; Console = 'Profile'; Resolution = 'Profile'; Upscaler = 'Profile'; UpscaleQuality = 'Profile'
-    FrameRate = 'Profile'; FrameGen = 'Off'; AntiLag = 'Off'; CrashFix = 'Auto'; Compile = 'Complete'; MemoryMode = 'Hybrid'; HybridCostHistory = 'On'; PsoBackgroundLimit = 'Adaptive'; PsoScheduling = 'Adaptive'; DriverPsoLimit = '2'; LegacyPsoCache = 'On'; PsoHotLimit = '256'; MeshCostHistory = 'On'; TextureCache = 'Intelligent'; RootReuse = 'On'; MetadataCache = 'On'; MeshLibrary = 'On'; NativeMemoryProfile = 'On'; VramBudget = 'Automatic'; GpuAllocator = 'Adaptive'; AliasPolicy = 'Buffers only'; EarlyBlobSkip = 'On'; StagingRetention = 'Adaptive'; StorageProfile = 'Original'; TextureReadAhead = 'Auto'; ModMenu = 'Off'; Window = 'Borderless'
+    FrameRate = 'Profile'; FrameGen = 'Off'; AntiLag = 'Off'; CrashFix = 'Auto'; Compile = 'Complete'; MemoryMode = 'Hybrid'; HybridCostHistory = 'On'; PsoBackgroundLimit = 'Adaptive'; PsoScheduling = 'Adaptive'; DriverPsoLimit = '2'; LegacyPsoCache = 'On'; PsoHotLimit = '512'; PsoHistoryRev = '1'; MeshCostHistory = 'On'; TextureCache = 'Intelligent'; RootReuse = 'On'; MetadataCache = 'On'; MeshLibrary = 'On'; NativeMemoryProfile = 'On'; VramBudget = 'Automatic'; GpuAllocator = 'Adaptive'; AliasPolicy = 'Buffers only'; EarlyBlobSkip = 'On'; StagingRetention = 'Adaptive'; StorageProfile = 'Original'; TextureReadAhead = 'Auto'; ModMenu = 'Off'; Window = 'Borderless'; CaptionStyle = 'Native theme'
     Controls = 'Auto'; Overlay = 'Off'; Intro = 'Skip'; Ultrawide = 'Off'; Prompts = 'Auto'; FirstPerson = 'Off'; RayTracing = 'Profile'; CrashData = 'Off'; GpuTimings = 'Off'; PreciseFrameWait = 'Off'; Extra = ''; Shortcut = ''; CacheDir = ''; SmoothOnce = ''
     D_texture_detail = 'Profile'; D_texture_streaming_quality = 'Profile'; D_lod_scale = 'Profile'; D_grass_lod = 'Profile'; D_small_cull_threshold = 'Profile'; D_directional_shadow_quality = 'Profile'; D_reflection_quality = 'Profile'; D_global_illumination_quality = 'Profile'; D_volumetrics_quality = 'Profile'; D_particle_quality = 'Profile'; D_hair_gpu_memory_budget = 'Profile'; D_rt_directional_shadows = 'Profile'; D_rt_dynamic_shadows = 'Profile'; D_motion_blur = 'Profile'; D_upscaler_sharpening = 'Profile'
 }
@@ -203,12 +224,17 @@ function Load-Settings {
     $s.PsoBackgroundLimit = 'Adaptive'
     foreach ($key in @('LegacyPsoCache','HybridCostHistory','MeshCostHistory','MetadataCache','MeshLibrary','RootReuse','EarlyBlobSkip')) { $s[$key] = 'On' }
     if ($s.DriverPsoLimit -notin @('Auto','1','2','4')) { $s.DriverPsoLimit = '2' }
-    if ($s.PsoHotLimit -notin @('128','256','512')) { $s.PsoHotLimit = '256' }
+    if ($s.PsoHistoryRev -ne '2') {
+        if ($s.PsoHotLimit -eq '256') { $s.PsoHotLimit = '512' }
+        $s.PsoHistoryRev = '2'
+    }
+    if ($s.PsoHotLimit -notin @('128','256','512')) { $s.PsoHotLimit = '512' }
     if ($s.NativeMemoryProfile -notin @('On','Off')) { $s.NativeMemoryProfile = 'On' }
     # The old synthetic budget was not a physical VRAM limit. Require an explicit opt-in again.
     $s.VramBudget = 'Automatic' # Session-only diagnostic opt-in, never restored from INI.
     if ($s.GpuTimings -notin @('On','Off')) { $s.GpuTimings = 'Off' }
     $s.Extra = Remove-RetiredWaveMask $s.Extra
+    if ($s.CaptionStyle -notin @('Native theme','Original')) { $s.CaptionStyle = 'Native theme' }
     if ($s.GpuAllocator -notin @('Original','Adaptive')) { $s.GpuAllocator = 'Adaptive' }
     if ($s.AliasPolicy -notin @('Safe (Off)','Buffers only')) { $s.AliasPolicy = 'Buffers only' }
     if ($s.TextureCache -notin @('Intelligent','Auto','512 MiB','1024 MiB')) { $s.TextureCache = 'Intelligent' }
@@ -292,6 +318,8 @@ function Get-Launch($hw, $s) {
     if ($fgPick -eq 'FSR 2x') { $e.JAXE_FRAME_GENERATION = '2x'; $e.JAXE_FRAME_GENERATOR = 'fsr'; $game['frame_generation'] = '2x'; $game['frame_generator'] = 'fsr' }
     elseif ($fgPick -match '^XeSS (\d)x$') { $e.JAXE_XESS_FG = $Matches[1] }
     $e.JAXE_DISPLAY_MODE = $s.Window.ToLower()
+    $e.N_VICE_NATIVE_CAPTION = if ($s.CaptionStyle -eq 'Original') { '0' } else { '1' }
+    $e.N_VICE_CUSTOM_CAPTION = '0'
     $e.JAXE_CONTROLS = switch ($s.Controls) { 'Mouse and keyboard' { 'mnk' } 'Controller only' { 'pad' } default { 'auto' } }
     # Controller only: the native mouse and keyboard (aim, map, menus, key prompts) off as well.
     if ($s.Controls -eq 'Controller only') { $e.JAXE_MNK = 0 }
@@ -309,13 +337,13 @@ function Get-Launch($hw, $s) {
     # RX 6000 crashes under load (driving fast, crashes, fights: the game's mesh culling at full tilt): mesh programs
     # declare the counts they really write (indirect mesh draws with the maxima page-faulted the driver).
     if ($s.CrashFix -ne 'Off' -and ($hw.Gen -eq 'RDNA2' -or $s.CrashFix -eq 'On (all AMD cards)')) { $e.JAXE_MESH_COUNTS = 'exact' }
-    if ($s.CrashData -eq 'On') { $e.JAXE_D3D12_DRED = 1 }
+    $e.JAXE_D3D12_DRED = if ($s.CrashData -eq 'On') { '1' } else { '0' }
     $e.JAXE_CARD_TIMES = if ($s.GpuTimings -eq 'On') { '1' } else { '0' }
     $e.JAXE_OPT_PRECISE_FRAME_WAIT = if ($s.PreciseFrameWait -eq 'On') { '1' } else { '0' }
     if ($s.Overlay -eq 'On') { $e.JAXE_PERF_OVERLAY = 1 }
     if ($s.Compile -eq 'Smooth') { $e.JAXE_PIPELINE_SMOOTH = 1 }
     $e.JAXE_OPT_MEMORY_LOG = '1'
-    $e.JAXE_OPT_OWNERSHIP_LOG = '1' # Read-only virtual memory attribution, optional.
+    $e.JAXE_OPT_OWNERSHIP_LOG = '0' # Keep memory sampling, skip the periodic virtual address walk.
     $e.JAXE_OPT_UNIFIED_MEMORY = '1' # Set to 0 in Advanced switches to compare allocator policy.
     $e.JAXE_OPT_STAGING_TRIM = if ($s.StagingRetention -eq 'Original') { '0' } else { '1' }
     $e.JAXE_OPT_BLOB_QUEUE_MIB = '256'
@@ -340,7 +368,7 @@ function Get-Launch($hw, $s) {
     $e.JAXE_OPT_PSO_LIVE_PRIORITY = '1'
     $e.JAXE_OPT_DEMAND = '0'; $e.JAXE_PRELOAD = '0'; $e.JAXE_OPT_PREDICTIVE = '0'
     $e.JAXE_OPT_HYBRID_HISTORY = '1'
-    $e.JAXE_OPT_PSO_HOT_LIMIT = if ($s.PsoHotLimit -in @('128','256','512')) { [string]$s.PsoHotLimit } else { '256' }
+    $e.JAXE_OPT_PSO_HOT_LIMIT = if ($s.PsoHotLimit -in @('128','256','512')) { [string]$s.PsoHotLimit } else { '512' }
     $e.JAXE_OPT_PSO_BACKGROUND_LIMIT = 'Adaptive'
     # The automatic frame reset after loads (flicker cure) only with 12 GB+: it makes the renderer's resources again,
     # and on 8 GB cards testers saw the frame rate fall after such a change.
@@ -367,6 +395,7 @@ function Get-Launch($hw, $s) {
     # Do not let old advanced switches restore consolidated modes or unsafe aliasing.
     $locked = @('JAXE_ALIAS_SHARE','JAXE_OPT_IDLE_TEXTURE_MIB','JAXE_OPT_ADAPTIVE_PSO','JAXE_OPT_LEGACY_PSO_CACHE','JAXE_OPT_MESH_COST_HISTORY','JAXE_OPT_PSO_LIVE_PRIORITY','JAXE_OPT_DEMAND','JAXE_PRELOAD','JAXE_OPT_PREDICTIVE','JAXE_OPT_HYBRID_HISTORY','JAXE_OPT_PSO_HOT_LIMIT','JAXE_OPT_PSO_BACKGROUND_LIMIT','JAXE_OPT_DRIVER_PSO_LIMIT')
     foreach ($kv in ((Remove-RetiredWaveMask $s.Extra) -split ';')) {
+        if ($kv.Trim() -match '^N_VICE_FOCUSED_WARM=([01])$') { $e.N_VICE_FOCUSED_WARM = $Matches[1]; continue }
         if ($kv.Trim() -match '^(JAXE_\w+|N_VICE_GPU_EXEC_V[45])=(.*)$' -and $Matches[1] -notin $locked) { $e[$Matches[1]] = $Matches[2].Trim() }
     }
     # Applied after Extra so a stale FSR override or FG cannot re-enable the isolated path.
@@ -798,7 +827,7 @@ $help = @{
     Resolution     = "The size the game renders its picture and HUD at.`nGame: its own (4K on Series X). Lower sizes are faster. Profile: Game with High end, 1080p with Low end."
     Upscaler       = "What scales the rendered picture up to the output.`nGame: the game's own FSR. FSR: AMD FSR 4 on RX 9000 (FSR 3.1 elsewhere, any card). XeSS: Intel XeSS, any card (sharpest on Intel Arc). Off: none.`nFrame generation needs FSR or XeSS. FSR 3.1 requests the older provider. Safe (no host FSR) disables host upscaling and frame generation even when other options request them."
     UpscaleQuality = "How much FSR or XeSS renders before upscaling: Quality 2/3 of the output, Balanced 0.58, Performance 1/2 (fastest, softer).`nOnly with FSR or XeSS picked."
-    FrameRate      = "The frame-rate cap. The game runs at normal speed at any frame rate (its timers follow real time).`n30: stable-frame target (33.33 ms). 60: higher cap. Uncapped: as fast as the PC can. 30 game, 60 shown: the game at 30 and FSR frame generation to 60 (smoother on weak PCs).`nProfile: 30."
+    FrameRate      = "The frame-rate cap. At startup with a 30 FPS cap, the original title simulation timing is preserved; higher caps retain the real-time timing workaround.`n30: stable-frame target (33.33 ms). 60: higher cap. Uncapped: as fast as the PC can. 30 game, 60 shown: the game at 30 and FSR frame generation to 60 (smoother on weak PCs).`nProfile: 30."
     FrameGen       = "Extra generated frames between the game's own: smoother motion, not faster game speed or input. Use only from about 40 real fps up; below that it smears.`nFSR 2x: any card. XeSS 2x: any card. XeSS 3x / 4x: Intel Arc only (other cards get 2x).`nTurns FSR on if the upscaler is Game. Turns Anti-Lag 2 off."
     AntiLag        = "AMD Radeon Anti-Lag 2: less delay between your input and the picture.`nAMD cards with a 2024 or newer driver only (RX 6000 and up). Not used with frame generation: the frame rate '30 game, 60 shown' uses frame generation too, so pick 60 or Uncapped with Frame generation Off for it."
     CrashFix       = "Fix for AMD cards that crash with 'device removed' a few seconds into the world (RX 6000 mostly; also helped an RX 9000 at the gun shop).`nAuto: on for RX 6000 (also the fix for crashes under load: driving fast, collisions, fights). On: every AMD card. Off: only if it causes problems. No effect on NVIDIA or Intel."
@@ -808,13 +837,13 @@ $help = @{
     StorageProfile = "Select the drive containing the source assets, not the shader cache. HDD (SATA): up to 4 streaming workers; SSD (SATA): up to 8; SSD (NVMe): up to 16. Original: unchanged CPU-based worker count. Experimental caps; smaller CPUs use fewer workers. Does not change quality, caches or pipeline workers. Advanced JAXE_DSTORAGE_WORKERS overrides the cap."
     TextureReadAhead = "Auto: group contiguous or overlapping queued file reads (raw, ZLIB and BCPack) on HDD. On: generic grouping on any storage. BCPack only: legacy restricted policy. Off: exact reads. Same file handle and lane, no completion boundary crossing; up to 8 requests / 256 KiB per group, 8 retained windows, 4 in-flight groups. Generic followers wait at most 50 ms; BCPack keeps 250 ms. No GPU residency changes."
     StagingRetention = "Adaptive: release non-current upload arenas after completed fences and 30 seconds idle. Original: keep upload arenas as before. Does not discard active textures or change shaders."
-    TextureCache = "Intelligent: reuse-aware bounded optional trim. Auto: previous idle cap up to 1 GiB. 512/1024 MiB: capped by budget fraction. Active textures are protected; actual DXGI pressure retains the existing emergency path."
+    TextureCache = "Intelligent: cool unused textures after quiet intervals and grow on frequent reloads when space allows. Auto: up to 1 GiB. Fixed choices respect the budget. Only idle textures can be evicted."
     NativeMemoryProfile = "Read-only native memory observations: DXGI residual, resource creation events, logical swap layout and creation counts. No per-object driver residency claim."
-    GpuAllocator = "Original: previous heap sizes. Adaptive: on effective budgets up to 8 GiB, new card buffer heaps are 32/64 MiB and texture pools use 32 MiB blocks. Fully empty aged card buffer spares may be released under pressure. Required resources can still exceed the requested budget. No live relocation."
+    GpuAllocator = "Adaptive: start with smaller card heaps, grow on sustained demand and retire idle spares. Up to 8 GiB, use 32/64 MiB card heaps. Original keeps the previous card heap sizes."
     AliasPolicy = "Buffers only: host sharing restricted to buffers. Safe (Off): independent memory. Texture aliasing has been retired. Restart required."
     VramBudget = "Automatic: real DXGI policy. 8 GB (diagnostic): optional 7168 MiB soft policy budget for controlled tests; NOT a physical cap. Required resources can exceed it."
     DriverPsoLimit = "Driver creation concurrency: Auto, 1, 2 or 4. New settings default to 2. Higher concurrency can increase tail latency."
-    PsoHotLimit = "Maximum historical PSOs selected for early materialization; not a global resident-object limit. Default 256."
+    PsoHotLimit = "Maximum historical PSOs selected for early materialization; not a global resident-object limit. Default 512."
     Compile        = "A shader met for the first time while playing.`nComplete: required pipelines are awaited; creation can stall even with a warm disk cache.`nSmooth: no long waits; things can pop in late, a rare one-time effect (face, hair) may look wrong until redone."
     ModMenu        = "Menyoo mod menu (third-party, MIT licence). F7 opens it, Ctrl+F7 reloads its files. Offline single player only.`nOff: not loaded at all (use Off if the game crashes at start). Tools > Mod Menu Update gets its newest version."
     Ultrawide      = "Renders at an ultrawide size with the right field of view and HUD (a free community mod, downloaded once from its author).`nAuto: this monitor's own size (only if wider than 16:9). Off: 16:9 with black bars at the sides. Heavier than 16:9: pair with FSR or XeSS.`nCan break the pause map; turn Off if something looks wrong."
@@ -836,7 +865,8 @@ $help = @{
     RayTracing     = "The game's ray-traced lighting, reflections and shadows (Series X only).`nOn: the game's own. Off: runs the Series S profile, the game's own mode without ray tracing (fastest, a little less detail).`nProfile: On with High end (Series X), Off with Low end (Series S)."
     PreciseFrameWait = "Experimental: sleep before the event deadline and use a bounded 250 us active wait. Does not change the requested frame rate, render quality, or GPU fences. Off: original wait. Compare in a controlled workload."
     GpuTimings     = "On: GPU timestamp zones by queue and pipeline, plus N_VICE_GPU_EXECUTION summaries. Diagnostic only; queries and readbacks may affect performance. Off: normal operation; use for FPS comparison."
-    CrashData      = "On: request DRED breadcrumbs and page fault data before D3D12 device creation. Extra diagnostic overhead; data availability depends on the driver. Off: normal operation. Fence/device-loss guards remain active in both modes. Use Tools > Save Logs after an authorized diagnostic test."
+    CrashData      = "On: request DRED breadcrumbs and page fault data before D3D12 device creation. Logs include N_VICE_GPU_FAULT_BREADCRUMB/HISTORY and allocation hints when supplied by the driver. Extra diagnostic overhead. Off: normal operation with queue/fence snapshots on device loss. Use Tools > Save Logs after a diagnostic test."
+    CaptionStyle   = "Native theme: DWM color treatment with Windows-owned frame and controls. Original: original Windows caption. Restart the game to apply."
     FirstPerson    = "Start in first-person view (the camera at the character's eyes). F7 or the F10 menu switches it in the game."
     Prompts        = "Which button icons the game shows. Auto: PlayStation symbols with a DualSense/DualShock connected, key caps with Mouse and keyboard, else Xbox. Takes effect at the next start."
     Intro          = "Skip: straight into the game, past the startup videos. Play: shows them."
@@ -1061,6 +1091,7 @@ Add-Choice $pDe 'Sharpening' 'D_upscaler_sharpening' @('Profile', 'off', '0.2', 
 # ---- System ----
 $pSy = New-Page 'Sistema' 'Janela, controles, memória e políticas do núcleo.'
 Add-Choice $pSy 'Window' 'Window' @('Borderless', 'Fullscreen', 'Windowed')
+Add-Choice $pSy 'Title bar' 'CaptionStyle' @('Native theme', 'Original')
 Add-Choice $pSy 'Controls' 'Controls' @('Auto', 'Mouse and keyboard', 'Controller only')
 Add-Choice $pSy 'Button icons' 'Prompts' @('Auto', 'Keyboard', 'PlayStation', 'Xbox')
 Add-Choice $pSy 'First-person view' 'FirstPerson' @('Off', 'On')
@@ -1091,7 +1122,7 @@ $pDiag.Controls.Add($xt)
 $pCache = New-Page 'Cache' 'Compilação de shaders, diretórios e recuperação segura.'
 $cacheLabel = New-Lbl '' 32 84 656 64 $Text $fSm
 $pCache.Controls.Add($cacheLabel); $pCache.Tag = 154
-Add-Tool $pCache 'Compile Shaders' "Precompile previously recorded pipelines with the game closed. Existing compatible entries are reused; new or rejected pipelines may still compile during play. Use the same cache folder and graphics settings." { Read-Form; Save-Settings $s; Start-Compile }
+Add-Tool $pCache 'Compile Shaders' "Precompile previously recorded pipelines with the game closed. Compute pipelines are scheduled first to reduce the long tail. Existing compatible entries are reused; new or rejected pipelines may still compile during play. Use the same cache folder and graphics settings." { Read-Form; Save-Settings $s; Start-Compile }
 Add-Tool $pCache 'Fix Shaders' "Move the shader cache aside when the picture looks broken or the game crashes on load. The next start compiles everything again." { if ((Show-Msg 'Mover o cache para backup? A próxima execução poderá recompilar shaders.' 'YesNo' 'Warning') -eq 'Yes') { Reset-Shaders } }
 Add-Tool $pCache 'Shader Cache Folder' "Where the compiled shaders are kept (several GB). Default: %LOCALAPPDATA%\jaxe\cache on C:. Pick a folder on another drive to copy missing cache entries there. The source is preserved; compatible entries can be reused." {
     Read-Form
@@ -1166,7 +1197,7 @@ $pPerf = New-Page 'Desempenho' 'Métricas reais do último log; nenhuma coleta a
 $perfInfo = New-Lbl 'Clique em Atualizar para ler o último log local.' 32 86 656 52 $Muted $fSm
 $pPerf.Controls.Add($perfInfo)
 $metricLabels = @{}
-$metricKeys = @('Mediana FPS','Mínima amostrada','Amostras >= 30 FPS','Preparação mediana','Pior ms/frame','Amostras válidas')
+$metricKeys = @('Mediana FPS','Mínima amostrada','Amostras >= 30 FPS','Preparação mediana','Pior ms/frame','Amostras válidas','Pico de RAM residente','Pico de VRAM local','Pico de GPU não local','Quadros até 33,33 ms','Pior 1% low por janela','Pausas de 100 ms ou mais')
 for ($i=0; $i -lt $metricKeys.Count; $i++) {
     $x = 32 + ($i % 3) * 222; $y = 146 + [math]::Floor($i / 3) * 104
     $tile = New-Object Windows.Forms.Panel -Property @{ Location = (New-Object Drawing.Point($x,$y)); Size = (New-Object Drawing.Size(212,94)); BackColor = $Card }
@@ -1175,10 +1206,10 @@ for ($i=0; $i -lt $metricKeys.Count; $i++) {
     $tile.Controls.Add($val); $metricLabels[$metricKeys[$i]] = $val
     $pPerf.Controls.Add($tile)
 }
-$perfNote = New-Lbl 'Filtro: intervalos com 1.000 ou mais draws/frame. Não equivale ao FPS mínimo instantâneo ou ao 1% low.' 32 365 656 48 $Muted $fSm
-$pPerf.Controls.Add($perfNote); $pPerf.Tag = 424
+$perfNote = New-Lbl 'Cenas com pelo menos 1.000 draws por quadro. O 1% low usa os quadros mais lentos de cada janela de 5 s com 100 ou mais quadros válidos. Os picos de memória incluem o carregamento.' 32 565 656 70 $Muted $fSm
+$pPerf.Controls.Add($perfNote); $pPerf.Tag = 642
 function Get-Median([double[]]$values) {
-    $sorted = @($values | Sort-Object); $n = $sorted.Count
+    $sorted = $values; [Array]::Sort($sorted); $n = $sorted.Length
     if ($n -eq 0) { return $null }
     $mid = [int][math]::Floor($n / 2)
     if ($n % 2) { return $sorted[$mid] }
@@ -1191,7 +1222,16 @@ function Refresh-Performance {
     if (-not $logFile) { $perfInfo.Text = 'Nenhum log local encontrado. Execute o núcleo primeiro.'; return }
     $fps = New-Object 'System.Collections.Generic.List[double]'
     $prep = New-Object 'System.Collections.Generic.List[double]'
-    $frame = New-Object 'System.Collections.Generic.List[double]'
+    $minFps = [double]::PositiveInfinity
+    $maxFrame = 0.0
+    $peaks = @{}
+    $activeCount = 0L
+    $within30 = 0L
+    $longPauses = 0L
+    $worstLow = [long]::MaxValue
+    $worstPresentUs = 0L
+    $memKeys = @{ working_set = 'Pico de RAM residente'; local_used = 'Pico de VRAM local'; nonlocal_used = 'Pico de GPU não local' }
+    $memoryPattern = [regex]'\b(working_set|local_used|nonlocal_used)\s*=\s*(\d+)\b'
     $hits = 0
     $culture = [Globalization.CultureInfo]::InvariantCulture
     $pattern = [regex]'(?<fps>\d+(?:\.\d+)?) fps, (?<frame>\d+(?:\.\d+)?) ms/frame \((?<prep>\d+(?:\.\d+)?) ms preparing:.*?\), (?<draw>\d+) draws/frame'
@@ -1200,21 +1240,64 @@ function Refresh-Performance {
         $f.UseWaitCursor = $true; $perfInfo.Text = "Lendo $($logFile.Name)..."; $perfInfo.Refresh()
         $reader = [IO.File]::OpenText($logFile.FullName)
         while ($null -ne ($logLine = $reader.ReadLine())) {
+            $isMemory = $logLine.Contains('JAXE_OPT_MEMORY_SAMPLE')
+            $isWindow = $logLine.Contains('N_VICE_ACTIVE_WINDOW')
+            if (-not $isMemory -and -not $isWindow -and -not $logLine.Contains('draws/frame')) { continue }
             $clean = [regex]::Replace($logLine, '\x1b\[[0-9;]*m', '')
+            if ($isWindow) {
+                if ($clean -match 'active_frames=(\d+)\s+within_30=(\d+)\s+stalls_100ms=(\d+)\s+worst_us=(\d+)\s+low_1_millifps=(\d+)') {
+                    $activeCount += [long]$Matches[1]
+                    $within30 += [long]$Matches[2]
+                    $longPauses += [long]$Matches[3]
+                    $worstPresentUs = [Math]::Max($worstPresentUs,[long]$Matches[4])
+                    if ([long]$Matches[5] -gt 0) { $worstLow = [Math]::Min($worstLow,[long]$Matches[5]) }
+                }
+                continue
+            }
+            if ($isMemory) {
+                $noDxgi = $clean -match '\bdxgi_available\s*=\s*false'
+                $noProcess = $clean -match '\bprocess_available\s*=\s*false'
+                foreach ($field in $memoryPattern.Matches($clean)) {
+                    $key = $field.Groups[1].Value
+                    if (($key -eq 'working_set' -and $noProcess) -or ($key -ne 'working_set' -and $noDxgi)) { continue }
+                    $bytes = 0L
+                    if ([long]::TryParse($field.Groups[2].Value, [ref]$bytes) -and
+                        (-not $peaks.ContainsKey($key) -or $bytes -gt $peaks[$key])) { $peaks[$key] = $bytes }
+                }
+                continue
+            }
             $m = $pattern.Match($clean)
             if (-not $m.Success -or [int64]$m.Groups['draw'].Value -lt 1000) { continue }
             $v = [double]::Parse($m.Groups['fps'].Value,$culture)
-            $fps.Add($v); $prep.Add([double]::Parse($m.Groups['prep'].Value,$culture)); $frame.Add([double]::Parse($m.Groups['frame'].Value,$culture))
+            $fps.Add($v)
+            $prep.Add([double]::Parse($m.Groups['prep'].Value,$culture))
+            $minFps = [Math]::Min($minFps, $v)
+            $maxFrame = [Math]::Max($maxFrame, [double]::Parse($m.Groups['frame'].Value,$culture))
             if ($v -ge 30) { $hits++ }
         }
-        if ($fps.Count -eq 0) { $perfInfo.Text = "$($logFile.Name) — sem amostras elegíveis."; return }
+        if ($activeCount -gt 0) {
+            $metricLabels['Quadros até 33,33 ms'].Text = '{0:N1}%' -f (100.0 * $within30 / $activeCount)
+            $metricLabels['Pausas de 100 ms ou mais'].Text = [string]$longPauses
+        }
+        if ($worstLow -lt [long]::MaxValue) {
+            $metricLabels['Pior 1% low por janela'].Text = '{0:N1} FPS' -f ($worstLow / 1000.0)
+        }
+        foreach ($k in $peaks.Keys) {
+            $metricLabels[$memKeys[$k]].Text = '{0:N2} GiB' -f ($peaks[$k] / 1GB)
+        }
+        if ($fps.Count -eq 0) { $perfInfo.Text = "$($logFile.Name) — sem amostras de FPS elegíveis."; return }
         $metricLabels['Mediana FPS'].Text = '{0:N1}' -f (Get-Median ($fps.ToArray()))
-        $metricLabels['Mínima amostrada'].Text = '{0:N1}' -f ($fps | Measure-Object -Minimum).Minimum
+        $metricLabels['Mínima amostrada'].Text = '{0:N1}' -f $minFps
         $metricLabels['Amostras >= 30 FPS'].Text = '{0:N1}%' -f (100.0 * $hits / $fps.Count)
         $metricLabels['Preparação mediana'].Text = '{0:N1} ms' -f (Get-Median ($prep.ToArray()))
-        $metricLabels['Pior ms/frame'].Text = '{0:N1} ms' -f ($frame | Measure-Object -Maximum).Maximum
+        $metricLabels['Pior ms/frame'].Text = '{0:N1} ms' -f $maxFrame
         $metricLabels['Amostras válidas'].Text = [string]$fps.Count
         $perfInfo.Text = "$($logFile.Name) | $($logFile.LastWriteTime)`r`n$hits de $($fps.Count) intervalos atingiram pelo menos 30 FPS."
+        if ($activeCount -gt 0 -and $worstPresentUs -gt 0) {
+            $late = $activeCount - $within30
+            $peakMs = '{0:N2}' -f ($worstPresentUs / 1000.0)
+            $perfInfo.Text = "$($logFile.Name) | $activeCount quadros analisados`r`n$late passaram de 33,33 ms. Pior quadro em $peakMs ms."
+        }
     } catch { $perfInfo.Text = "Não foi possível ler o log: $($_.Exception.Message)" }
     finally { if ($reader) { $reader.Dispose() }; $f.UseWaitCursor = $false }
 }
@@ -1223,6 +1306,8 @@ Add-Tool $pPerf 'Abrir logs' 'Abre os registros locais para análise detalhada.'
 
 $pUpdates = New-Page 'Atualizações' 'Histórico local da versão instalada; sem atualização automática do upstream.'
 foreach ($entry in @(
+    @('Preview 76.2','Preparação antecipada por histórico, estados gráficos compartilhados e tempos por quadro.'),
+    @('Preview 76.1','Alocação adaptativa, cache incremental e picos de RAM e VRAM em Desempenho.'),
     @('Launcher 2.0','Miami Native: interface, navegação, leitura de logs e acompanhamento do processo.'),
     @('Preview 26','Planejamento de cópias na stack, contabilização em passagem única e buscas por hash.'),
     @('Preview 25','Compactação de intervalos in-place e caminho rápido para intervalo único.'),

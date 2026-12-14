@@ -509,7 +509,16 @@ static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
     let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Mips::default))
+    let m = g.get_or_insert_with(Mips::default);
+    let result = f(m);
+    // Releasing the last COM reference can invoke the driver. Unlink the
+    // entry while locked, then let the driver run without blocking readers.
+    if !m.store.detached.is_empty() {
+        let released = std::mem::take(&mut m.store.detached);
+        drop(g);
+        drop(released);
+    }
+    result
 }
 
 /// Buffers registered and not landed: with none, a request's destination
@@ -1586,13 +1595,14 @@ struct Stored {
 #[derive(Default)]
 struct Store {
     by_name: HashMap<Name, Stored>,
+    detached: Vec<Arc<Hosted>>,
     /// The kept side, least recently kept first: by when, the name.
     kept: BTreeMap<u64, Name>,
     tick: u64,
     kept_bytes: u64,
     /// Bytes dropped that the system may count still: submissions started
     /// and the frame at the drop, the bytes.
-    going: VecDeque<(u64, u64, u64)>,
+    going: PendingDrops,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: u64,
     // Proactive trimming is distinct from budget pressure. Hysteresis avoids
@@ -1605,8 +1615,13 @@ struct Store {
     opt_reused_bytes: u64,
     opt_kept_hits: u64,
     opt_pressure: bool,
+    quiet_windows: u8,
     opt_window_frame: u64,
     opt_window_rerequests: u64,
+    opt_window_bytes: u64,
+    opt_window_hits: u64,
+    opt_growth_windows: u64,
+    opt_contract_windows: u64,
     opt_thrash: bool,
     opt_soft_drops: u64,
     opt_soft_bytes: u64,
@@ -1670,7 +1685,11 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes, opt_hits: 0, opt_last_hit: 0 });
+        if let Some(old) = self.by_name.insert(name, Stored {
+            hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes, opt_hits: 0, opt_last_hit: 0,
+        }) {
+            self.detached.push(old.hosted);
+        }
         true
     }
 
@@ -1711,7 +1730,7 @@ impl Store {
         }
         self.looked = frame;
         let finished = crate::host::finished();
-        self.going.retain(|&(started, at, _)| finished < started || frame < at.saturating_add(GOING_FRAMES));
+        self.going.retire(finished, frame);
         if self.kept.is_empty() {
             self.opt_trimming = false;
             return;
@@ -1726,7 +1745,7 @@ impl Store {
             return;
         }
         // Preserve the upstream pressure policy in the other modes.
-        let going: u64 = self.going.iter().map(|g| g.2).sum();
+        let going = self.going.bytes;
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked != 0 {
             if let Some([heaps, taken]) = crate::texheap::bytes() {
@@ -1760,23 +1779,42 @@ impl Store {
     /// below the real DXGI budget. Never relax the upstream pressure path
     /// near the real budget. Bound optional eviction work on the render path.
     fn trim_intelligent(&mut self, frame: u64, f: crate::cardmem::Figures) {
-        let cap = opt_cap_for_budget(None, f.budget);
-        self.opt_cap = cap;
-        if frame.saturating_sub(self.opt_window_frame) >= 60 {
-            self.opt_thrash = self.opt_reused.saturating_sub(self.opt_window_rerequests) >= 64;
+        let window = frame.saturating_sub(self.opt_window_frame) >= 60;
+        if window {
+            let misses = self.opt_reused.saturating_sub(self.opt_window_rerequests);
+            let bytes = self.opt_reused_bytes.saturating_sub(self.opt_window_bytes);
+            let hits = self.opt_kept_hits.saturating_sub(self.opt_window_hits);
+            // Both many small rerequests and fewer expensive rerequests matter.
+            // Require a meaningful miss fraction for the count-only trigger.
+            self.opt_thrash = misses >= 64 && misses.saturating_mul(20) >= hits
+                || bytes >= 8 << 20;
+            self.quiet_windows = if misses == 0 && hits < 16 {
+                self.quiet_windows.saturating_add(1)
+            } else { 0 };
             self.opt_window_rerequests = self.opt_reused;
+            self.opt_window_bytes = self.opt_reused_bytes;
+            self.opt_window_hits = self.opt_kept_hits;
             self.opt_window_frame = frame;
         }
         let hard = real_pressure(f.system, f.used);
+        let previous = self.opt_cap;
+        let target = intelligent_cap(f, self.kept_bytes, previous, window && self.opt_thrash, hard);
+        let cap = cool_idle_cap(f.budget, target, window && self.quiet_windows >= 4);
+        if previous != 0 && cap > previous {
+            self.opt_growth_windows = self.opt_growth_windows.saturating_add(1);
+        } else if previous != 0 && cap < previous {
+            self.opt_contract_windows = self.opt_contract_windows.saturating_add(1);
+        }
+        self.opt_cap = cap;
         if hard { self.opt_hard_frames = self.opt_hard_frames.saturating_add(1); }
         if self.opt_thrash { self.opt_thrash_frames = self.opt_thrash_frames.saturating_add(1); }
         self.opt_pressure = pressure_latched(f.used, f.target(), self.opt_pressure);
-        let going: u64 = self.going.iter().map(|g| g.2).sum();
+        let going = self.going.bytes;
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         let mut dropped = 0u64;
         let mut count = 0usize;
-        let limit = if self.opt_thrash { 8 << 20 } else { 32 << 20 };
-        let floor = if self.opt_thrash { (128u64 << 20).min(cap) } else { 0 };
+        let limit = if self.opt_thrash && !self.opt_pressure { 8 << 20 } else { 32 << 20 };
+        let floor = if self.opt_thrash && !self.opt_pressure { (128u64 << 20).min(cap) } else { 0 };
         if hard || self.opt_pressure {
             if let Some([heaps, taken]) = crate::texheap::bytes() {
                 let mut free = heaps.saturating_sub(taken).saturating_add(going);
@@ -1843,14 +1881,42 @@ impl Store {
             return None;
         }
         let s = self.by_name.remove(&name)?;
+        self.detached.push(s.hosted);
         self.opt_recent.insert(name, s.key, frame, s.bytes);
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.going.push_back((crate::host::started(), frame, s.bytes));
+        self.going.add(crate::host::started(), frame, s.bytes);
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
+    }
+}
+
+// Retire only after both conditions have been met. Store::trim and these
+// submissions are serialized by the store lock. A delayed frame only holds
+// an estimate for longer, never a reference to an evicted texture.
+#[derive(Default)]
+struct PendingDrops {
+    batches: VecDeque<(u64, u64, u64)>,
+    bytes: u64,
+}
+impl PendingDrops {
+    fn add(&mut self, started: u64, frame: u64, bytes: u64) {
+        self.bytes += bytes;
+        if let Some((f, at, n)) = self.batches.back_mut()
+            && *f == started && *at == frame {
+            *n += bytes;
+        } else {
+            self.batches.push_back((started, frame, bytes));
+        }
+    }
+    fn retire(&mut self, finished: u64, frame: u64) {
+        while let Some(&(f, at, n)) = self.batches.front() {
+            if f > finished || frame < at.saturating_add(GOING_FRAMES) { break; }
+            self.batches.pop_front();
+            self.bytes -= n;
+        }
     }
 }
 
@@ -1898,7 +1964,7 @@ fn idle_policy() -> IdlePolicy {
             else if value.eq_ignore_ascii_case("intelligent") { IdlePolicy::Intelligent }
             else if let Ok(n) = value.parse::<u64>() { IdlePolicy::Fixed(n.min(8192) << 20) }
             else { IdlePolicy::Auto };
-        tracing::info!(?policy, "N_VICE_TEXTURE_RESIDENCY_POLICY");
+        tracing::info!(?policy, intelligent_revision = 3, "N_VICE_TEXTURE_RESIDENCY_POLICY");
         policy
     })
 }
@@ -1925,6 +1991,31 @@ fn adaptive_idle_cap(budget: u64, used: u64, target: u64, reserve: u64, kept: u6
     desired.min(previous.saturating_add(64 << 20))
 }
 
+// Keep the warm starting capacity. After four quiet windows, release up
+// to 64 MiB per window. Repeated reads stop contraction immediately and
+// expensive rerequests can grow the cap again with measured headroom.
+fn cool_idle_cap(budget: u64, cap: u64, quiet: bool) -> u64 {
+    if !quiet { return cap; }
+    let floor = (budget / 16).min(512 << 20);
+    cap.min(cap.saturating_sub(64 << 20).max(floor))
+}
+
+fn intelligent_cap(f: crate::cardmem::Figures, kept: u64, previous: u64, grow: bool, hard: bool) -> u64 {
+    let base = (f.budget / 16).min(512 << 20);
+    let upper = (3u64 << 30).min(f.budget / 4).max(base);
+    let cap = if previous == 0 { opt_cap_for_budget(None, f.budget) } else { previous.clamp(base, upper) };
+    if hard { return base.min(cap); }
+    let safe = f.target().saturating_sub(f.reserve()).saturating_sub(256 << 20);
+    if f.used > safe {
+        return cap.min(kept.saturating_sub(f.used - safe).max(base));
+    }
+    if !grow || kept < opt_low_water(cap) { return cap; }
+    let room = safe - f.used;
+    if room < 64 << 20 { return cap; }
+    let candidate = cap.saturating_add(room.min(256 << 20)).min(kept.saturating_add(room)).min(upper);
+    cap.max(candidate)
+}
+
 fn reuse_score(hits: u8, last: u64, frame: u64) -> u8 {
     if frame.saturating_sub(last) > 600 { 0 } else { hits }
 }
@@ -1943,14 +2034,14 @@ fn opt_should_trim(bytes: u64, cap: u64, trimming: bool) -> bool {
 
 /// Snapshot of the indexed idle set and estimated pending releases. The
 /// latter is not an exact measure of freed or resident GPU memory.
-pub(crate) fn opt_texture_stats() -> [u64; 17] {
+pub(crate) fn opt_texture_stats() -> [u64; 19] {
     with_mips(|m| [m.store.kept_bytes, m.store.kept.len() as u64,
-        m.store.by_name.len() as u64, m.store.going.iter().map(|g| g.2).sum(),
+        m.store.by_name.len() as u64, m.store.going.bytes,
         OPT_IDLE_DROPS.load(Relaxed), OPT_IDLE_BYTES.load(Relaxed), m.store.opt_cap,
         m.store.opt_kept_hits, m.store.opt_reused, m.store.opt_reused_bytes,
         m.store.opt_soft_drops, m.store.opt_soft_bytes, m.store.opt_hard_frames,
         m.store.opt_thrash_frames, m.store.opt_protected, m.store.opt_pressure as u64,
-        m.store.opt_thrash as u64])
+        m.store.opt_thrash as u64, m.store.opt_growth_windows, m.store.opt_contract_windows])
 }
 
 #[cfg(test)]
@@ -1990,6 +2081,28 @@ mod opt_texture_tests {
         assert_eq!(adaptive_idle_cap(0, u64::MAX, 0, 0, 0, 0), 0);
     }
     #[test]
+    fn intelligent_v2_grows_only_with_churn_and_headroom() {
+        let gib = 1u64 << 30;
+        let f = crate::cardmem::Figures { budget: 14*gib, system: 14*gib, used: 10*gib };
+        assert_eq!(intelligent_cap(f, gib, gib, false, false),gib);
+        assert_eq!(intelligent_cap(f, gib/2, gib, true, false),gib);
+        assert_eq!(intelligent_cap(f, gib, gib, true, false),gib+(256<<20));
+        assert_eq!(intelligent_cap(f, 3*gib, 3*gib, true, false),3*gib);
+        // An idle set temporarily below its cap does not force contraction.
+        assert_eq!(intelligent_cap(f, gib/2, 2*gib, false, false),2*gib);
+    }
+    #[test]
+    fn intelligent_v2_budget_contraction_and_small_card_bound() {
+        let gib = 1u64 << 30;
+        let f = crate::cardmem::Figures { budget: 14*gib, system: 14*gib, used: 13*gib };
+        assert_eq!(intelligent_cap(f, 2*gib, 3*gib, true, true),gib/2);
+        assert!(intelligent_cap(f, 2*gib, 3*gib, true, false)<2*gib);
+        let small = crate::cardmem::Figures { budget: 7*gib, system: 14*gib, used: 4*gib };
+        assert_eq!(intelligent_cap(small, 3*gib, 3*gib, true, false),7*gib/4);
+        let absent = crate::cardmem::Figures { budget: 0, system: 0, used: 0 };
+        assert_eq!(intelligent_cap(absent, 0, 0, true, true),0);
+    }
+    #[test]
     fn recent_eviction_matches_description_and_expires() {
         let mut recent = RecentTextureDrops::default();
         let name = Name { path: 1, index: 2, first: 3 };
@@ -2006,6 +2119,41 @@ mod opt_texture_tests {
         assert_eq!(recent.order.len(), RECENT_DROP_LIMIT);
         assert_eq!(recent.take(Name { path: 0, index: 0, first: 0 }, [0; 14], 101), None);
     }
+    #[test]
+    fn cold_cache_can_shrink_and_recover() {
+        let gib = 1u64 << 30;
+        let f = crate::cardmem::Figures { budget: 15*gib, system: 15*gib, used: 8*gib };
+        let mut cap = intelligent_cap(f, gib, 0, false, false);
+        assert_eq!(cap, gib);
+        for _ in 0..20 {
+            let held = intelligent_cap(f, cap, cap, false, false);
+            assert_eq!(cool_idle_cap(f.budget, held, false), cap);
+            cap = cool_idle_cap(f.budget, held, true);
+        }
+        assert_eq!(cap, gib/2);
+        assert_eq!(intelligent_cap(f, cap, cap, true, false), 3*gib/4);
+    }
+
+    #[test]
+    fn pending_releases_match_per_texture_accounting() {
+        let mut drops = PendingDrops::default();
+        let mut old = VecDeque::new();
+        for frame in 0..250u64 {
+            for j in 0..256 {
+                let submission = 2*frame + j/128;
+                drops.add(submission, frame, j+1);
+                old.push_back((submission, frame, j+1));
+            }
+            let done = (2*frame).saturating_sub(13);
+            drops.retire(done, frame);
+            old.retain(|&(s, f, _)| done < s || frame < f + GOING_FRAMES);
+            assert_eq!(drops.bytes, old.iter().map(|e| e.2).sum::<u64>());
+            assert!(drops.batches.len() * 128 <= old.len());
+        }
+        drops.retire(u64::MAX, u64::MAX);
+        assert_eq!(drops.bytes, 0);
+    }
+
     #[test]
     fn idle_cache_hysteresis() {
         assert!(!opt_should_trim(1024, 1024, false));

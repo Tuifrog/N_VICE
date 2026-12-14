@@ -90,7 +90,9 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
         }
     }
     let mut order: Vec<usize> = (0..elements.len()).collect();
-    order.sort_by_key(|&i| (elements[i].row.unwrap_or(u32::MAX), elements[i].col));
+    // Preserve the metadata order when multiple elements share a row.
+    // DXIL validation compares each declaration, including its usage bits.
+    order.sort_by_key(|&i| elements[i].row.unwrap_or(u32::MAX));
     for i in order {
         let (e, offset) = (&elements[i], offsets[i]);
         let used = e.usage << e.col;
@@ -393,5 +395,31 @@ fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
     }
     for (s, v) in state.iter_mut().zip([a, b, c, d]) {
         *s = s.wrapping_add(v);
+    }
+}
+
+#[cfg(test)]
+mod packed_input_tests {
+    use super::*;
+
+    #[test]
+    fn declaration_order_within_a_packed_register() {
+        let elem = |index, row, col, cols, usage| SigElement {
+            name: "TEXCOORD".to_owned(), index, kind: 0, comp: 9, interp: 2,
+            row: Some(row), col, cols, usage, half: false,
+        };
+        let elements = [
+            elem(9, 2, 3, 1, 1),
+            elem(2, 0, 0, 4, 15),
+            elem(3, 2, 0, 3, 5),
+        ];
+        let list = |input| {
+            let s = signature(&elements, input);
+            s[8..104].chunks_exact(32).map(|e| {
+                (u32::from_le_bytes(e[8..12].try_into().unwrap()), e[24], e[25])
+            }).collect::<Vec<_>>()
+        };
+        assert_eq!(list(true), [(2,15,15), (9,8,8), (3,7,5)]);
+        assert_eq!(list(false), [(2,15,0), (9,8,7), (3,7,10)]);
     }
 }

@@ -235,6 +235,9 @@ pub fn view_slot_freeing(handle: u64) {
 /// holding a buffer view reads (`crate::draw`'s pass over the buffer views
 /// shaders pick by index) is told the slot changed.
 pub fn view_slot_freed(handle: u64) {
+    // The detoured free is deferred. Do not enqueue an early buffer
+    // remirror; view_slot_returning performs the notification instead.
+    if crate::slotfree::active() { return; }
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
     {
@@ -257,9 +260,11 @@ pub fn view_slot_freed(handle: u64) {
 pub(crate) fn view_slot_returning(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
-        && host.keeps(index)
     {
-        mirror_now(handle);
+        if host.keeps(index) || host.is_made(index) || host.is_buffer_slot(index) {
+            host.buffer_slot_freed(index);
+            mirror_now(handle);
+        }
     }
 }
 
@@ -456,8 +461,7 @@ pub(crate) enum View {
 impl View {
     /// Whether the view reads buffer memory (constant buffers, buffer views
     /// of resources or of memory): such views get host slots only for
-    /// draws. So does an unordered-access view of a texture the title
-    /// placed, which gets no host view on any path (`host::make`).
+    /// draws. Placed texture UAVs are texture views, not buffers.
     pub(crate) fn is_buffer(&self) -> bool {
         const BUFFER: u32 = 1;
         match self {
@@ -467,7 +471,7 @@ impl View {
             // memory (`host::placed_texture`), whose bytes come at that
             // object's statements or from the card. Its slot is made at
             // the write.
-            View::Placed(unordered, resource, _) => *unordered || resource[0] == BUFFER,
+            View::Placed(_, resource, _) => resource[0] == BUFFER,
             View::Constant(..) => true,
             View::Shader(r, _) | View::Unordered(r, _, _) => {
                 crate::resource::buffer_bytes(*r as This).is_some()

@@ -141,6 +141,8 @@ pub struct Resources {
     /// Every scalar memory access by address (`s_load_*`, `s_store_*`), and
     /// every global memory access (`global_*`, the dynamic term per lane).
     pub scalar: Vec<(Site, Address)>,
+    /// FLAT address proven to be the first two words of a table view.
+    pub flat_views: Vec<(Site, Site)>,
     pub descriptors: Vec<Descriptor>,
     /// Direct descriptor sources with a draw-evaluable index.
     pub root_indexed_views: Vec<RootIndexedView>,
@@ -298,12 +300,32 @@ pub fn track(
                     offset,
                     soffset,
                     ..
-                } if inst.name().contains("_load_") || inst.name().contains("_store_") => {
+                } if inst.name().contains("_load_") || inst.name().contains("_store_") || inst.name().starts_with("s_atomic_") => {
                     let address = t
                         .smem_address(inst, base, *offset, soffset)
                         .or_else(|why| t.by_address(why))
                         .map_err(fail)?;
                     out.scalar.push((site, address));
+                }
+                Fields::Flat {addr,saddr,offset,..} if inst.name().starts_with("flat_") => {
+                    // Only the exact address words of a fixed descriptor table
+                    // load at entry may select the paged-global lowering. A
+                    // failed proof must not turn scratch/LDS into global memory.
+                    if let Some(load)=t.flat_view_source(inst,addr.as_ref(),site) {
+                        out.flat_views.push((site,load));
+                        out.scalar.push((site,Address{param:MEMORY,offset:0,dynamic:None}));
+                    } else if inst.name().starts_with("flat_load_") {
+                        let address=t.flat_address(inst,addr.as_ref(),saddr.as_ref(),*offset).map_err(fail)?;
+                        out.scalar.push((site,address));
+                    } else {return Err(fail("flat store/atomic address aperture not proven global"));}
+                }
+                Fields::Flat {saddr:Some(base),..} if inst.name().starts_with("global_") && inst.name().ends_with("_addtid") => {
+                    // ADDTID has no VADDR. Prove the scalar base using the
+                    // SMEM address analysis; retain only the tracked-memory path.
+                    let address=t.smem_address(inst,base,0,&Operand::Const(128))
+                        .or_else(|why|t.by_address(why)).map_err(fail)?;
+                    if address.param!=MEMORY {return Err(fail("global addtid requires tracked memory"));}
+                    out.scalar.push((site,address));
                 }
                 Fields::Flat {
                     addr,
@@ -868,6 +890,7 @@ impl<'a> Tracer<'a> {
             && let Fields::Valu(f) = &inst.fields
             && f.abs == 0
             && f.neg == 0
+            && !f.clamp && f.omod == 0 && f.opsel == 0
             && f.sdwa.is_none()
             && f.dpp.is_none()
             && let Some(t) = f.src.first().and_then(|s| self.vterm(inst, s))
@@ -890,6 +913,23 @@ impl<'a> Tracer<'a> {
         } else {
             Err(why)
         }
+    }
+
+    fn flat_view_source(&self,inst:&Inst,addr:Option<&Operand>,site:Site)->Option<Site> {
+        if self.stage!=HwStage::Cs || site.0!=0 {return None;}
+        if self.p.blocks[0].insts[..site.1].iter().any(|i|i.writes.iter().any(|(r,_)| matches!(*r,Reg::S(c) if c==crate::ir::EXEC || c==crate::ir::EXEC+1))) {return None;}
+        let &Operand::Vector{reg,dwords:2}=addr? else{return None;};
+        let (Term::Value(lo),Term::Value(masked_hi))=(self.vorigin(inst.read(Reg::V(reg))?),self.vorigin(inst.read(Reg::V(reg.checked_add(1)?))?)) else{return None;};
+        let (_,terms)=self.sop2(masked_hi,&["s_and_b32"])?;
+        let hi=match terms{[Term::Value(v),Term::Const(0xff)]|[Term::Const(0xff),Term::Value(v)]=>v,_=>return None};
+        let load=self.defs[lo.0 as usize]?;
+        if load.0!=0 || load.1>=site.1 || self.defs[hi.0 as usize]!=Some(load){return None;}
+        let def=self.inst(load);
+        let Fields::Smem{data:Some(Operand::Scalar{code,..}),base,offset,soffset,..}=&def.fields else{return None;};
+        if !matches!(def.name(),"s_load_dwordx2"|"s_load_dwordx4") || def.write(Reg::S(*code))!=Some(lo) || def.write(Reg::S(code.checked_add(1)?))!=Some(hi){return None;}
+        let a=self.smem_address(def,base,*offset,soffset).ok()?;
+        if a.dynamic.is_some() || a.offset%32!=0 || !self.layout.get(a.param).is_some_and(|p|p.root==RootType::Table){return None;}
+        Some(load)
     }
 
     /// A global memory address: an SGPR pair plus a VGPR offset, or a VGPR

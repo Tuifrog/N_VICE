@@ -115,13 +115,6 @@ pub(crate) mod pred {
     #[allow(dead_code)]
     pub const ONE: u8 = 6;
     pub const ORD: u8 = 7;
-    pub const UNO: u8 = 8;
-    pub const UEQ: u8 = 9;
-    pub const UGT: u8 = 10;
-    pub const UGE: u8 = 11;
-    pub const ULT: u8 = 12;
-    pub const ULE: u8 = 13;
-    pub const UNE: u8 = 14;
     #[allow(dead_code)]
     pub const TRUE: u8 = 15;
     pub const EQ: u8 = 32;
@@ -640,10 +633,11 @@ impl Module {
         }
     }
 
-    /// Reverse postorder from the entry, predecessors, immediate dominators
-    /// (Cooper, Harvey and Kennedy; `usize::MAX` for unreachable blocks).
-    fn analyze(&self) -> (Vec<usize>, Vec<Vec<usize>>, Vec<usize>) {
+    /// Canonical reachable block layout, preserving successor order. Used by
+    /// both dominance analysis and the DXIL writer.
+    fn reverse_postorder(&self) -> Vec<usize> {
         let n = self.blocks.len();
+        if n == 0 { return Vec::new(); }
         let succs = |b: usize| successors(self.blocks[b].term);
         let mut seen = vec![false; n];
         let mut post = Vec::new();
@@ -665,7 +659,16 @@ impl Module {
             }
         }
         post.reverse();
-        let rpo = post;
+        post
+    }
+
+    /// Reverse postorder from the entry, predecessors, immediate dominators
+    /// (Cooper, Harvey and Kennedy; `usize::MAX` for unreachable blocks).
+    fn analyze(&self) -> (Vec<usize>, Vec<Vec<usize>>, Vec<usize>) {
+        let n = self.blocks.len();
+        if n == 0 { return (Vec::new(), Vec::new(), Vec::new()); }
+        let succs = |b: usize| successors(self.blocks[b].term);
+        let rpo = self.reverse_postorder();
         let mut order = vec![usize::MAX; n];
         for (i, &b) in rpo.iter().enumerate() {
             order[b] = i;
@@ -738,6 +741,7 @@ impl Module {
         }
         w.exit();
 
+        let mut scratch: Vec<u64> = Vec::new();
         w.enter(TYPE_BLOCK, 4);
         w.record(1, &[self.types.len() as u64]);
         for t in &self.types {
@@ -749,32 +753,29 @@ impl Module {
                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
                 TypeDef::Array(n, e) => w.record(11, &[u64::from(*n), u64::from(e.0)]),
                 TypeDef::Struct(name, fields) => {
-                    let mut r = vec![0];
-                    r.extend(fields.iter().map(|f| u64::from(f.0)));
+                    scratch.clear();
+                    scratch.push(0);
+                    scratch.extend(fields.iter().map(|f| u64::from(f.0)));
                     match name {
                         Some(n) => {
-                            w.record(19, &chars(n));
-                            w.record(20, &r);
+                            w.record_str(19, &[], n);
+                            w.record(20, &scratch);
                         }
-                        None => w.record(18, &r),
+                        None => w.record(18, &scratch),
                     }
                 }
                 TypeDef::Func(ret, params) => {
-                    let mut r = vec![0, u64::from(ret.0)];
-                    r.extend(params.iter().map(|p| u64::from(p.0)));
-                    w.record(21, &r);
+                    scratch.clear();
+                    scratch.extend([0, u64::from(ret.0)]);
+                    scratch.extend(params.iter().map(|p| u64::from(p.0)));
+                    w.record(21, &scratch);
                 }
             }
         }
         w.exit();
 
-        w.record(2, &chars("dxil-ms-dx"));
-        w.record(
-            3,
-            &chars(
-                "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
-            ),
-        );
+        w.record_str(2, &[], "dxil-ms-dx");
+        w.record_str(3, &[], "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64");
         let first_const = (self.globals.len() + self.funcs.len()) as u64;
         for g in &self.globals {
             // [type, address space << 2 | explicit type | constant, init id
@@ -837,8 +838,9 @@ impl Module {
                 Const::Int(v) => w.record(4, &[signed(*v)]),
                 Const::Float(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Aggregate(ids) => {
-                    let r: Vec<u64> = ids.iter().map(|&i| const_id(i)).collect();
-                    w.record(7, &r);
+                    scratch.clear();
+                    scratch.extend(ids.iter().map(|&i| const_id(i)));
+                    w.record(7, &scratch);
                 }
             }
         }
@@ -851,26 +853,7 @@ impl Module {
         // its forward predecessors (drivers take a branch to an earlier
         // block for a loop's back edge).
         let succs = |b: usize| successors(self.blocks[b].term);
-        let mut seen = vec![false; self.blocks.len()];
-        let mut post = Vec::new();
-        let mut stack = vec![(0usize, 0usize)];
-        seen[0] = true;
-        while let Some(top) = stack.last_mut() {
-            let (b, k) = *top;
-            top.1 += 1;
-            match succs(b).get(k) {
-                Some(&s) if !seen[s] => {
-                    seen[s] = true;
-                    stack.push((s, 0));
-                }
-                Some(_) => {}
-                None => {
-                    post.push(b);
-                    stack.pop();
-                }
-            }
-        }
-        post.reverse();
+        let mut post = self.reverse_postorder();
         let mut pos = vec![u64::MAX; self.blocks.len()];
         for (n, &b) in post.iter().enumerate() {
             pos[b] = n as u64;
@@ -878,29 +861,27 @@ impl Module {
         // An empty latch (only a branch back to its loop header) is folded
         // into its one predecessor, so the exiting block is the latch as in
         // DXC's loops; the AMD driver hangs on divergent loops otherwise.
-        let mut preds = vec![Vec::new(); self.blocks.len()];
-        for &b in &post {
-            for &s in succs(b).iter() {
-                preds[s].push(b);
-            }
-        }
+        // Latch folding only needs to distinguish zero, one and multiple
+        // incoming edges. Duplicate edges still count as multiple.
+        let preds = unique_predecessors(self, &post);
         let mut fold = vec![None; self.blocks.len()];
         for &b in &post {
             let blk = &self.blocks[b];
-            if let (Some(Term::Br(h)), true, [p]) = (
+            if let (Some(Term::Br(h)), true, Incoming::One(p)) = (
                 blk.term,
                 blk.phis.is_empty() && blk.body.is_empty(),
-                &preds[b][..],
+                preds[b],
             ) && pos[h] < pos[b]
-                && !succs(*p).contains(&h)
+                && !succs(p).contains(&h)
                 // Not into the latch of another loop: one block would close
                 // two loops (see `split_shared_latches`).
-                && !succs(*p).iter().any(|&s| s != b && pos[s] <= pos[*p])
+                && !succs(p).iter().any(|&s| s != b && pos[s] <= pos[p])
             {
-                fold[b] = Some((*p, h));
+                fold[b] = Some((p, h));
             }
         }
-        let layout: Vec<usize> = post.into_iter().filter(|&b| fold[b].is_none()).collect();
+        post.retain(|&b| fold[b].is_none());
+        let layout = post;
         let mut pos = vec![u64::MAX; self.blocks.len()];
         for (n, &b) in layout.iter().enumerate() {
             pos[b] = n as u64;
@@ -937,21 +918,20 @@ impl Module {
         w.enter(METADATA_BLOCK, 3);
         for m in &self.mds {
             match m {
-                MdDef::Str(s) => w.record(1, &chars(s)),
+                MdDef::Str(s) => w.record_str(1, &[], s),
                 MdDef::Value(ty, v) => w.record(2, &[u64::from(ty.0), u64::from(abs(*v))]),
                 MdDef::Node(ops) => {
-                    let r: Vec<u64> = ops
-                        .iter()
-                        .map(|o| o.map_or(0, |m| u64::from(m.0) + 1))
-                        .collect();
-                    w.record(3, &r);
+                    scratch.clear();
+                    scratch.extend(ops.iter().map(|o| o.map_or(0, |m| u64::from(m.0) + 1)));
+                    w.record(3, &scratch);
                 }
             }
         }
         for (name, nodes) in &self.named {
-            w.record(4, &chars(name));
-            let r: Vec<u64> = nodes.iter().map(|m| u64::from(m.0)).collect();
-            w.record(10, &r);
+            w.record_str(4, &[], name);
+            scratch.clear();
+            scratch.extend(nodes.iter().map(|m| u64::from(m.0)));
+            w.record(10, &scratch);
         }
         w.exit();
         // The metadata kinds an LLVM 3.7 module declares, as DXC writes them.
@@ -975,18 +955,14 @@ impl Module {
         .into_iter()
         .enumerate()
         {
-            let mut r = vec![id as u64];
-            r.extend(chars(kind));
-            w.record(6, &r);
+            w.record_str(6, &[id as u64], kind);
         }
         w.exit();
 
         w.enter(VALUE_SYMTAB_BLOCK, 4);
         let names = self.globals.iter().map(|g| &g.name);
         for (i, name) in names.chain(self.funcs.iter().map(|f| &f.name)).enumerate() {
-            let mut r = vec![i as u64];
-            r.extend(chars(name));
-            w.record(1, &r);
+            w.record_str(1, &[i as u64], name);
         }
         w.exit();
 
@@ -994,7 +970,7 @@ impl Module {
         w.record(1, &[layout.len() as u64]);
         let mut inst_id = base;
         // The operands of variable-length records, reused across them.
-        let mut r: Vec<u64> = Vec::new();
+        let mut r = scratch;
         for b in layout.iter().map(|&b| &self.blocks[b]) {
             for &i in b.phis.iter().filter(|&&i| live[i as usize]).chain(&b.body) {
                 let inst = &self.insts[i as usize];
@@ -1060,6 +1036,22 @@ impl Module {
         w.exit();
         w.finish()
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Incoming { None, One(usize), Multiple }
+
+fn unique_predecessors(m: &Module, reachable: &[usize]) -> Vec<Incoming> {
+    let mut incoming = vec![Incoming::None; m.blocks.len()];
+    for &b in reachable {
+        for &s in successors(m.blocks[b].term).iter() {
+            incoming[s] = match incoming[s] {
+                Incoming::None => Incoming::One(b),
+                _ => Incoming::Multiple,
+            };
+        }
+    }
+    incoming
 }
 
 const MODULE_BLOCK: u64 = 8;
@@ -1135,10 +1127,6 @@ fn successors(term: Option<Term>) -> Succs {
     }
 }
 
-fn chars(s: &str) -> Vec<u64> {
-    s.bytes().map(u64::from).collect()
-}
-
 /// LLVM's signed VBR operand: magnitude shifted left, sign in bit 0.
 fn signed(v: i64) -> u64 {
     if v >= 0 {
@@ -1151,10 +1139,10 @@ fn signed(v: i64) -> u64 {
 /// The bitstream: little-endian 32-bit words filled from bit 0.
 #[derive(Default)]
 struct Writer {
-    words: Vec<u32>,
+    output: Vec<u8>,
     cur: u64,
     bits: u32,
-    /// Per open block: abbreviation width, index of its length word.
+    /// Per open block: abbreviation width, byte offset after its length word.
     stack: Vec<(u32, usize)>,
 }
 
@@ -1168,7 +1156,7 @@ impl Writer {
         self.cur |= v << self.bits;
         self.bits += width;
         while self.bits >= 32 {
-            self.words.push(self.cur as u32);
+            self.output.extend_from_slice(&(self.cur as u32).to_le_bytes());
             self.cur >>= 32;
             self.bits -= 32;
         }
@@ -1185,7 +1173,7 @@ impl Writer {
 
     fn align(&mut self) {
         if self.bits > 0 {
-            self.words.push(self.cur as u32);
+            self.output.extend_from_slice(&(self.cur as u32).to_le_bytes());
             self.cur = 0;
             self.bits = 0;
         }
@@ -1202,15 +1190,16 @@ impl Writer {
         self.vbr(id, 8);
         self.vbr(u64::from(width), 4);
         self.align();
-        self.words.push(0);
-        self.stack.push((width, self.words.len()));
+        self.output.extend_from_slice(&[0; 4]);
+        self.stack.push((width, self.output.len()));
     }
 
     fn exit(&mut self) {
         self.emit(0, self.width()); // END_BLOCK
         self.align();
         let (_, start) = self.stack.pop().expect("open block");
-        self.words[start - 1] = (self.words.len() - start) as u32;
+        let words = u32::try_from((self.output.len() - start) / 4).expect("bitcode block too large");
+        self.output[start - 4..start].copy_from_slice(&words.to_le_bytes());
     }
 
     /// An unabbreviated record.
@@ -1223,8 +1212,103 @@ impl Writer {
         }
     }
 
+    /// Same unabbreviated record as `record`, without materializing one
+    /// u64 for each byte of a name or metadata string.
+    fn record_str(&mut self, code: u64, prefix: &[u64], text: &str) {
+        self.emit(3, self.width());
+        self.vbr(code, 6);
+        self.vbr((prefix.len() + text.len()) as u64, 6);
+        for &o in prefix { self.vbr(o, 6); }
+        for o in text.bytes() { self.vbr(u64::from(o), 6); }
+    }
+
     fn finish(mut self) -> Vec<u8> {
         self.align();
-        self.words.iter().flat_map(|w| w.to_le_bytes()).collect()
+        self.output
+    }
+}
+
+#[cfg(test)]
+mod nte2_dxil_layout_tests {
+    use super::*;
+    #[test]
+    fn reachable_layout_preserves_diamond_and_loop_edges() {
+        let mut m = Module::default();
+        for _ in 0..6 { m.new_block(); }
+        let c = m.bool(true);
+        m.terminate(0, Term::CondBr(c, 1, 2));
+        m.terminate(1, Term::Br(3));
+        m.terminate(2, Term::Br(3));
+        m.terminate(3, Term::CondBr(c, 1, 4));
+        m.terminate(4, Term::Ret);
+        m.terminate(5, Term::Ret);
+        let (order, preds, idom) = m.analyze();
+        assert_eq!(order, vec![0, 2, 1, 3, 4]);
+        assert_eq!(m.reverse_postorder(), order);
+        assert_eq!(preds[1], vec![0, 3]);
+        assert_eq!(idom, vec![0, 0, 0, 0, 3, usize::MAX]);
+        assert!(Module::default().reverse_postorder().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod nte2_stream_tests {
+    use super::*;
+    #[test]
+    fn direct_string_records_are_byte_identical_to_materialized_records() {
+        let mut seed=73u64;
+        for n in 0..256 {
+            let text: String=(0..n).map(|_| {
+                seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                char::from_u32(((seed >> 32) % 0xd800) as u32).unwrap()
+            }).collect();
+            let prefix=[seed, n as u64];
+            let mut a=Writer::default(); let mut b=Writer::default();
+            a.bytes(b"BC\xC0\xDE"); b.bytes(b"BC\xC0\xDE");
+            a.enter(METADATA_BLOCK,3); b.enter(METADATA_BLOCK,3);
+            a.record(1,&[7]); b.record(1,&[7]);
+            let mut operands=prefix.to_vec(); operands.extend(text.bytes().map(u64::from));
+            a.record(6,&operands); b.record_str(6,&prefix,&text);
+            a.record(3,&[0,9]); b.record(3,&[0,9]); a.exit(); b.exit();
+            assert_eq!(a.finish(),b.finish());
+        }
+    }
+}
+
+#[cfg(test)]
+mod nte2_direct_byte_tests {
+    use super::*;
+    #[test]
+    fn nested_block_lengths_are_little_endian_words() {
+        let mut w=Writer::default(); w.bytes(b"BC\xC0\xDE");
+        w.enter(8,3); let outer=w.output.len();
+        w.record(1,&[1]); w.enter(15,4); let inner=w.output.len();
+        w.record(3,&[0,1,u64::MAX]); w.exit(); let end_inner=w.output.len();
+        w.exit(); let end_outer=w.output.len(); let bytes=w.finish();
+        assert_eq!(&bytes[..4],b"BC\xC0\xDE");
+        for (start,end) in [(outer,end_outer),(inner,end_inner)] {
+            let count=u32::from_le_bytes(bytes[start-4..start].try_into().unwrap());
+            assert_eq!(count as usize*4,end-start);
+        }
+    }
+}
+
+#[cfg(test)]
+mod nte2_unique_predecessor_tests {
+    use super::*;
+    #[test]
+    fn counts_duplicate_edges_and_ignores_unreachable_sources() {
+        let mut m = Module::default();
+        for _ in 0..6 { m.new_block(); }
+        let c = m.bool(true);
+        m.terminate(0, Term::CondBr(c, 1, 1));
+        m.terminate(1, Term::Br(2));
+        m.terminate(2, Term::CondBr(c, 1, 3));
+        m.terminate(3, Term::Ret);
+        m.terminate(4, Term::Br(3));
+        m.terminate(5, Term::Ret);
+        let order = m.reverse_postorder();
+        assert_eq!(unique_predecessors(&m, &order), vec![Incoming::None,
+            Incoming::Multiple, Incoming::One(1), Incoming::One(2), Incoming::None, Incoming::None]);
     }
 }

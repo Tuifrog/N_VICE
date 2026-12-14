@@ -40,7 +40,7 @@ use super::host::{GraphicsState, HostPipeline};
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
-    pub(crate) graphics: Option<Box<GraphicsState>>,
+    pub(crate) graphics: Option<Arc<GraphicsState>>,
     queue_state: AtomicU8,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state).
@@ -80,7 +80,9 @@ unsafe impl Sync for Pending {}
 
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
-        let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
+        let description = graphics.as_ref().map(|g| g.describe()).unwrap_or_default();
+        let key = key_from_description(shaders.iter().map(|s| (s.stage, s.hash.as_str())), &description);
+        let graphics = graphics.map(|state| intern_graphics(state, &description));
         Pending {
             shaders,
             graphics,
@@ -150,7 +152,9 @@ impl Pending {
         if self.made.get().is_some() {
             return;
         }
+        let offline = offline_precompile();
         if let Some(why) = left_out(&self.shaders) {
+            if offline { OFFLINE_EXCLUDED.fetch_add(1, Ordering::Relaxed); }
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
             let _ = self.made.set(None);
             let (lock, done) = &DONE;
@@ -183,7 +187,7 @@ impl Pending {
         // and released again, 102,687 in 43 to 47 s of the menu's hold
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
-        let warming = !self.computes() && !self.predictive_keep.load(Ordering::Relaxed)
+        let warming = (!self.computes() || offline) && !self.predictive_keep.load(Ordering::Relaxed)
             && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
@@ -205,7 +209,13 @@ impl Pending {
             }
             made = host();
         }
-        let compute = made.is_some() && self.computes();
+        if offline && made.is_none() {
+            OFFLINE_FAILED.fetch_add(1, Ordering::Relaxed);
+        }
+        // The offline process never dispatches. Keep validating compute PSOs
+        // through the driver and cache as before, but release their live objects
+        // after creation just like unrequested graphics. No gameplay change.
+        let compute = made.is_some() && self.computes() && !offline;
         let keep = made.is_none() || compute || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX
@@ -272,15 +282,45 @@ impl Pending {
     }
 }
 
+// Shader permutations often have identical graphics state. Keep one
+// immutable allocation per distinct description; the index owns no state.
+static REUSED_STATES: AtomicU64 = AtomicU64::new(0);
+static NEW_STATES: AtomicU64 = AtomicU64::new(0);
+fn intern_graphics(state: Box<GraphicsState>, description: &str) -> Arc<GraphicsState> {
+    type Table = HashMap<blake3::Hash, std::sync::Weak<GraphicsState>>;
+    static TABLE: OnceLock<Mutex<Table>> = OnceLock::new();
+    let id = blake3::hash(description.as_bytes());
+    let mut table = TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+        .lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(held) = table.get(&id).and_then(std::sync::Weak::upgrade)
+        && held.equivalent(&state)
+    {
+        REUSED_STATES.fetch_add(1, Ordering::Relaxed);
+        return held;
+    }
+    let owned = Arc::<GraphicsState>::from(state);
+    // Limit bookkeeping even for workloads with no shared states.
+    if table.len() < 16_384 || table.contains_key(&id) {
+        table.insert(id, Arc::downgrade(&owned));
+    }
+    NEW_STATES.fetch_add(1, Ordering::Relaxed);
+    owned
+}
+
 /// What identifies a title pipeline across runs: its shaders, by stage and
 /// container hash, and all its graphics state holds.
 pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, graphics: Option<&GraphicsState>) -> String {
+    let state = graphics.map(GraphicsState::describe).unwrap_or_default();
+    key_from_description(shaders, &state)
+}
+
+fn key_from_description<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, state: &str) -> String {
     let mut key = blake3::Hasher::new();
     for (stage, hash) in shaders {
         key.update(stage.as_bytes());
         key.update(hash.as_bytes());
     }
-    key.update(graphics.map(|g| g.describe()).unwrap_or_default().as_bytes());
+    key.update(state.as_bytes());
     key.finalize().to_hex()[..32].to_owned()
 }
 
@@ -929,7 +969,7 @@ fn until_made(p: &Pending, left: Duration) {
 }
 
 /// The key of the quad mask variant of the pipeline with `key`.
-fn quad_key(key: &str) -> String {
+pub(super) fn quad_key(key: &str) -> String {
     blake3::hash(format!("{key} quad mask").as_bytes()).to_hex()[..32].to_owned()
 }
 
@@ -962,6 +1002,8 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     static LISTED: std::sync::Once = std::sync::Once::new();
     if preload() {
         LISTED.call_once(listed);
+    } else if super::hot::hybrid_enabled() && !offline_precompile() {
+        LISTED.call_once(start_history_warm);
     }
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
@@ -970,10 +1012,15 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
             queue(&p);
         } else {
             predictive_queue(&p);
-            // Keep Hybrid eager for ordinary recipes; selected recipes bypass
-            // speculative backpressure and are materialized, not blob-only.
+            // With a mature history do not spend translation memory and
+            // CPU on every permutation created at the menu. Unseen keys
+            // still take the unmodified REQUESTED path on their first draw.
             if super::hot::hybrid_enabled() && !p.predictive_keep.load(Ordering::Relaxed) {
-                queue(&p);
+                if super::hot::plan().speculate(&p.key) {
+                    queue(&p);
+                } else {
+                    HISTORY_DEFERRED.fetch_add(1, Ordering::Relaxed);
+                }
             }
             // The quad variant is a separate key, included in the same cap.
             if p.graphics.is_some() && super::hot::selected(&quad_key(&p.key)) {
@@ -984,6 +1031,47 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         queue(&p);
     }
     p
+}
+
+static HISTORY_DEFERRED: AtomicU64 = AtomicU64::new(0);
+
+fn start_history_warm() {
+    let plan = super::hot::plan();
+    if !plan.focused { return; }
+    let Some(dir) = super::blobs::dir() else { return; };
+    let result = std::thread::Builder::new().name("nvice-first-use".into()).spawn(move || {
+        let started = Instant::now();
+        let (list, stored) = match super::created::early_candidates(&dir, &plan.hot) {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!(%error, "PSO history unavailable, continuing with title creations");
+                return;
+            }
+        };
+        let mut resolved = 0usize;
+        for record in &list {
+            let shaders: Option<Vec<_>> = record.shaders.iter().map(|(stage, hash)| {
+                stored.get(hash).filter(|s| s.stage == *stage).cloned()
+            }).collect();
+            let Some(shaders) = shaders else { continue; };
+            let graphics = record.graphics();
+            if graphics.is_none() { continue; }
+            let pending = Pending::new(shaders, graphics);
+            let variant = quad_key(&pending.key);
+            let base_hot = plan.hot.contains_key(&pending.key);
+            let quad_hot = plan.hot.contains_key(&variant);
+            if !base_hot && !quad_hot { continue; }
+            let base = shared(pending);
+            if base_hot { predictive_queue(&base); }
+            if quad_hot { predictive_queue(&shared(Pending::quad_of(&base))); }
+            resolved += 1;
+        }
+        tracing::info!(candidates=list.len(), resolved, unique_shaders=stored.len(),
+            scan_and_queue_ms=started.elapsed().as_millis() as u64, "N_VICE_HISTORY_WARM");
+    });
+    if let Err(error) = result {
+        tracing::warn!(%error, "PSO history thread unavailable, continuing with title creations");
+    }
 }
 
 fn predictive_queue(p: &Arc<Pending>) {
@@ -1043,13 +1131,30 @@ fn preload() -> bool {
     })
 }
 
+// Offline work is a separate CLI process, with no title or render thread.
+static OFFLINE_PRECOMPILE: AtomicBool = AtomicBool::new(false);
+static OFFLINE_SUBMITTED: AtomicU64 = AtomicU64::new(0);
+static OFFLINE_FAILED: AtomicU64 = AtomicU64::new(0);
+static OFFLINE_EXCLUDED: AtomicU64 = AtomicU64::new(0);
+static OFFLINE_MISSING: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn offline_precompile() -> bool { OFFLINE_PRECOMPILE.load(Ordering::Relaxed) }
+
+// Two linear passes, no sorting, allocation or duplicated records. Long compute
+// work starts as early as possible, while retaining FIFO within both classes.
+pub(super) fn listed_order<T>(items: &[T], offline: bool, compute: impl Fn(&T) -> bool + Copy) -> impl Iterator<Item = &T> {
+    (0..if offline { 2 } else { 1 }).flat_map(move |pass| {
+        items.iter().filter(move |item| !offline || ((pass == 0) == compute(item)))
+    })
+}
+
 fn listed() {
-    HOLD.store(true, Ordering::Relaxed);
-    let spawned = std::thread::Builder::new().name("jaxe-pipelines-listed".into()).spawn(|| {
+    let offline = offline_precompile();
+    if !offline { HOLD.store(true, Ordering::Relaxed); }
+    let spawned = std::thread::Builder::new().name("jaxe-pipelines-listed".into()).spawn(move || {
         let began = Instant::now();
         let list = super::created::list();
-        let bytes = super::created::container_bytes();
-        let mut stored = super::created::ListedShaders::new(&bytes);
+        let stored = super::created::load_referenced(&list, offline);
         let with_variant = super::created::quads();
         let target_sets: HashSet<String> = list
             .iter()
@@ -1057,11 +1162,13 @@ fn listed() {
             .filter_map(|listed| Some(listed.graphics()?.target_set()))
             .collect();
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
-        for listed in &list {
+        for listed in listed_order(&list, offline, |l| {
+            matches!(l.shaders.as_slice(), [("compute", _)])
+        }) {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
                 .iter()
-                .map(|(stage, hash)| stored.resolve(stage, hash))
+                .map(|(_, hash)| stored.get(hash).cloned())
                 .collect();
             let Some(shaders) = shaders else {
                 without_shader += 1;
@@ -1086,13 +1193,21 @@ fn listed() {
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        if offline {
+            OFFLINE_MISSING.store(without_shader, Ordering::Relaxed);
+            // The listing is the only recipe producer in the offline command.
+            // Workers and queued variants own their own Arcs; the dedup table
+            // need not retain completed recipes until the process exits.
+            let recipes = SHARED.lock().unwrap_or_else(|e| e.into_inner()).take();
+            drop(recipes);
+        }
+        LISTED_QUEUED.store(true, Ordering::Release);
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        LISTED_QUEUED.store(true, Ordering::Release);
     }
-    progress();
+    if !offline { progress(); }
 }
 
 /// Whether [`listed`] has queued all it had.
@@ -1162,24 +1277,22 @@ pub fn wait_until_all_made() {
 }
 
 /// The launcher's precompile (`jaxe precompile`): every pipeline earlier runs met made now, without the title, on
-/// every worker; a progress line every 2 s. Returns the count made. The made ones' blobs go to disk as at a run.
+/// every worker; a progress line every 2 s. Returns the count submitted. Successful blobs go to disk as at a run.
 pub(crate) fn precompile() -> u64 {
     let began = Instant::now();
+    OFFLINE_PRECOMPILE.store(true, Ordering::Relaxed);
+    tracing::info!(compute_first = true, release_compute = true, reuse_verified_compute = super::blobs::offline_compute_reuse_enabled(), "N_VICE_OFFLINE_COMPILE_POLICY");
     listed();
-    while !LISTED_QUEUED.load(Ordering::Relaxed) {
+    while !LISTED_QUEUED.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(50));
     }
-    if WAITING.load(Ordering::Relaxed) == 0 {
-        // No list yet: the lists are written as the game makes pipelines in play.
-        return 0;
-    }
-    let total = WAITING.load(Ordering::Relaxed).max(1);
+    // Count all unique admitted tasks, including those completed while the
+    // listing thread was still producing them. WAITING alone is not a total.
+    let total = OFFLINE_SUBMITTED.load(Ordering::Relaxed);
     let mut last = Instant::now();
-    // The last few can be compiles the driver takes minutes over (or never ends): after 60 s without one finished,
-    // the rest is left to the game, and the count of those said.
     let mut moved = (WAITING.load(Ordering::Relaxed), Instant::now());
     loop {
-        let left = WAITING.load(Ordering::Relaxed);
+        let left = WAITING.load(Ordering::Acquire);
         if left < moved.0 {
             moved = (left, Instant::now());
         } else if left > 0 && moved.1.elapsed() > Duration::from_secs(60) {
@@ -1188,14 +1301,22 @@ pub(crate) fn precompile() -> u64 {
         }
         if last.elapsed() >= Duration::from_secs(2) || left == 0 {
             let done = total.saturating_sub(left);
-            println!("compiling shaders: {done} / {total} ({:.0}%), {} s", 100.0 * done as f64 / total as f64, began.elapsed().as_secs());
+            let pct = if total == 0 { 0.0 } else { 100.0 * done as f64 / total as f64 };
+            println!("compiling shaders: {done} / {total} ({pct:.0}%), {} s", began.elapsed().as_secs());
             last = Instant::now();
         }
-        if left == 0 {
-            break;
-        }
+        if left == 0 { break; }
         std::thread::sleep(Duration::from_millis(200));
     }
+    let left = WAITING.load(Ordering::Acquire);
+    tracing::info!(submitted = total, processed = total.saturating_sub(left), remaining = left,
+        failed = OFFLINE_FAILED.load(Ordering::Relaxed), excluded = OFFLINE_EXCLUDED.load(Ordering::Relaxed),
+        missing_recipes = OFFLINE_MISSING.load(Ordering::Relaxed),
+        released = RELEASED.load(Ordering::Relaxed), existing_blobs = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+        verified_compute_reused = super::blobs::offline_compute_reused(),
+        dxil_hits = crate::shader_cache::counts().0, dxil_translated = crate::shader_cache::counts().1,
+        dxil_incremental_promotions = crate::shader_cache::incremental_hits(),
+        elapsed_ms = began.elapsed().as_millis() as u64, "N_VICE_OFFLINE_COMPILE_SUMMARY");
     total
 }
 
@@ -1205,7 +1326,7 @@ static FINISHED: AtomicU64 = AtomicU64::new(0);
 /// One left the queue made.
 fn finished() {
     FINISHED.fetch_add(1, Ordering::Relaxed);
-    if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+    if WAITING.fetch_sub(1, Ordering::AcqRel) == 1 {
         say_drained();
     }
 }
@@ -1487,6 +1608,9 @@ pub(super) fn report_delivery() {
     };
     tracing::info!(background_limit = speculative_limit(requested).unwrap_or(0), background_entries = background,
         selected_entries = selected, requested_entries = requested,
+        history_deferred = HISTORY_DEFERRED.load(Ordering::Relaxed),
+        state_reused = REUSED_STATES.load(Ordering::Relaxed),
+        state_created = NEW_STATES.load(Ordering::Relaxed),
         background_peak = SPECULATIVE_PEAK.load(Ordering::Relaxed),
         speculative_deferred = SPECULATIVE_DEFERRED.load(Ordering::Relaxed),
         stale_background_removed = SPECULATIVE_COMPACTED.load(Ordering::Relaxed),
@@ -1508,6 +1632,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
+            if offline_precompile() { OFFLINE_SUBMITTED.fetch_add(1, Ordering::Relaxed); }
             p.make();
         }
         return;
@@ -1528,6 +1653,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
     if let Some(new) = queue.push(p, priority) {
         if super::hot::hybrid_enabled() { SPECULATIVE_PEAK.fetch_max(queue.queued.len() as u64, Ordering::Relaxed); }
         if new {
+            if offline_precompile() { OFFLINE_SUBMITTED.fetch_add(1, Ordering::Relaxed); }
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
         if super::adaptive::enabled() { AVAILABLE.notify_all(); } else { AVAILABLE.notify_one(); }
@@ -1603,7 +1729,9 @@ fn workers() -> bool {
                     // SAFETY: a plain call on our own thread.
                     unsafe {
                         use windows::Win32::System::Threading::*;
-                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                        let priority = if offline_precompile() { THREAD_PRIORITY_NORMAL }
+                            else { THREAD_PRIORITY_BELOW_NORMAL };
+                        let _ = SetThreadPriority(GetCurrentThread(), priority);
                     }
                     loop {
                         let asked = Instant::now();
@@ -1717,6 +1845,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn offline_order_is_stable_complete_and_runtime_is_unchanged() {
+        let items = [(false, 0), (true, 1), (false, 2), (true, 3), (false, 4)];
+        let ids = |offline| listed_order(&items, offline, |x| x.0).map(|x| x.1).collect::<Vec<_>>();
+        assert_eq!(ids(true), vec![1, 3, 0, 2, 4]);
+        assert_eq!(ids(false), vec![0, 1, 2, 3, 4]);
+        assert_eq!(listed_order::<(bool, u32)>(&[], true, |x| x.0).count(), 0);
+    }
+
+    #[test]
     fn parse_wait_budget_handles_opt_in_values() {
         assert_eq!(parse_wait_budget(None), None);
         assert_eq!(parse_wait_budget(Some("")), None);
@@ -1824,4 +1961,34 @@ mod opt_pipeline_tests {
         assert!(Arc::ptr_eq(&q.pop(true).unwrap(), &low));
     }
 
+}
+
+#[cfg(test)]
+mod shared_state_tests {
+    use super::*;
+
+    #[test]
+    fn same_description_is_not_sufficient_to_share_state() {
+        let a = Box::new(GraphicsState::default());
+        let b = Box::new(GraphicsState::default());
+        let mut different = Box::new(GraphicsState::default());
+        different.topology.0 += 1;
+        let first = intern_graphics(a, "test-only-collision");
+        let second = intern_graphics(b, "test-only-collision");
+        let third = intern_graphics(different, "test-only-collision");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(!Arc::ptr_eq(&first, &third));
+    }
+
+    #[test]
+    fn pipeline_identity_matches_the_original_encoding() {
+        let g = Box::new(GraphicsState::default());
+        let mut original = blake3::Hasher::new();
+        let shader = super::super::shader("pixel", b"identity-test");
+        original.update(b"pixel");
+        original.update(shader.hash.as_bytes());
+        original.update(g.describe().as_bytes());
+        let p = Pending::new(vec![shader], Some(g));
+        assert_eq!(p.key(), &original.finalize().to_hex()[..32]);
+    }
 }

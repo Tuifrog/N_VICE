@@ -1,6 +1,6 @@
 //! Optional first-use PSO history. Only keys and observed first-use wait scores
 //! are stored; no shader bytes, driver objects or GPU resources are serialized.
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -66,7 +66,7 @@ fn ranked(scores: &HashMap<String, u64>, limit: usize) -> Vec<(String, u64)> {
     rows
 }
 
-fn parse(s: &str) -> HashMap<String, u64> {
+pub(super) fn parse(s: &str) -> HashMap<String, u64> {
     let mut scores = HashMap::new();
     for line in s.lines().take(MAX_HISTORY * 2) {
         let Some((key, score)) = line.split_once(' ') else { continue };
@@ -100,7 +100,6 @@ fn learn(scores: &mut HashMap<String, u64>, key: &str, score: u64) {
 
 struct History {
     prior: HashMap<String, u64>,
-    selected: HashSet<String>,
     observed: HashMap<String, u64>,
     dirty: bool,
 }
@@ -134,19 +133,44 @@ fn history() -> &'static Mutex<History> {
                 file.take(MAX_FILE + 1).read_to_string(&mut data).ok()?;
                 (data.len() as u64 <= MAX_FILE).then(|| parse(&data))
             }).unwrap_or_default();
-        let selected: HashSet<_> = ranked(&prior, limit()).into_iter()
-            .filter(|(_, score)| !hybrid_enabled() || *score >= 20)
-            .map(|(k,_)| k).collect();
-        tracing::info!(history_keys = prior.len(), selected = selected.len(),
-            limit = limit(), mesh_cost_history = mesh_cost_enabled(), history_file = history_file(), "JAXE_OPT_PSO_PREWARM_HISTORY");
-        Mutex::new(History { prior, selected, observed: HashMap::new(), dirty: false })
+        let plan = WarmPlan::from_scores(&prior, limit(), hybrid_enabled());
+        tracing::info!(history_keys = prior.len(), selected = plan.hot.len(),
+            focused = plan.focused, limit = limit(), mesh_cost_history = mesh_cost_enabled(),
+            history_file = history_file(), "JAXE_OPT_PSO_PREWARM_HISTORY");
+        let _ = PLAN.set(plan);
+        Mutex::new(History { prior, observed: HashMap::new(), dirty: false })
     })
 }
 
+// Immutable for this run. Reading it on each title creation never
+// contends with the history writer or with first-draw measurements.
+static PLAN: OnceLock<WarmPlan> = OnceLock::new();
+pub(super) struct WarmPlan {
+    pub(super) hot: HashMap<String,u64>,
+    known: std::collections::HashSet<String>,
+    pub(super) focused: bool,
+}
+impl WarmPlan {
+    pub(super) fn from_scores(prior: &HashMap<String,u64>, cap: usize, hybrid: bool) -> Self {
+        let hot: HashMap<_,_> = ranked(prior, cap).into_iter()
+            .filter(|(_,score)| !hybrid || *score >= 20).collect();
+        let focused = hybrid && prior.len() >= 256 && hot.len() >= 32
+            && !std::env::var_os("N_VICE_FOCUSED_WARM").is_some_and(|v| v == "0");
+        Self { hot, focused, known: prior.keys().cloned().collect() }
+    }
+
+    pub(super) fn speculate(&self, key: &str) -> bool {
+        !self.focused || self.known.contains(key)
+    }
+}
+pub(super) fn plan() -> &'static WarmPlan {
+    if let Some(plan) = PLAN.get() { return plan; }
+    let _ = history();
+    PLAN.get().expect("history publishes its immutable plan")
+}
 pub(super) fn selected_score(key: &str) -> Option<u64> {
     if !enabled() { return None; }
-    let h = history().lock().unwrap_or_else(|e| e.into_inner());
-    if h.selected.contains(key) { h.prior.get(key).copied() } else { None }
+    plan().hot.get(key).copied()
 }
 pub(super) fn selected(key: &str) -> bool { selected_score(key).is_some() }
 
@@ -293,5 +317,30 @@ mod opt_mesh_cost_tests {
     fn bounded_and_never_zero() {
         assert_eq!(learned_score(u64::MAX, u64::MAX, u64::MAX, true), MAX_SCORE);
         assert_eq!(learned_score(0, 0, 0, false), 1);
+    }
+}
+
+#[cfg(test)]
+mod focused_warm_tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_history_does_not_restrict_background_work() {
+        let empty = WarmPlan::from_scores(&HashMap::new(),512,true);
+        assert!(empty.speculate("not-seen"));
+        let scores = (0..800).map(|n| (format!("{n:032x}"), 1)).collect();
+        let sparse = WarmPlan::from_scores(&scores,512,true);
+        assert!(sparse.hot.is_empty() && sparse.speculate("not-seen"));
+    }
+
+    #[test]
+    fn slowest_first_and_known_cold_recipes_remain_eligible() {
+        let scores = (1..=800u64).map(|n| (format!("{n:032x}"), n)).collect();
+        let mut plan = WarmPlan::from_scores(&scores,512,true);
+        assert_eq!(plan.hot.len(),512);
+        assert!(plan.hot.values().all(|&v| v >= 289));
+        plan.focused = true;
+        assert!(plan.speculate(&format!("{:032x}",1)));
+        assert!(!plan.speculate("not-seen"));
     }
 }

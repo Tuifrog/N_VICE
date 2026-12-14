@@ -64,12 +64,18 @@ const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 
-// Keep existing alignment and maximum piece size. Only new card heaps
-// change size; existing pieces and CPU-side heaps are never relocated.
-fn heap_size(compact: bool, card: bool, budget: u64, len: u64) -> u64 {
-    if compact && card && crate::cardmem::compact_budget(budget) {
-        if len <= (8 << 20) { 32 << 20 } else { 64 << 20 }
-    } else { HEAP }
+// Small pools start with smaller heaps. Busy pools grow back to the existing
+// batch size to amortize CreateHeap calls. All pieces retain STEP alignment.
+fn heap_size(adaptive: bool, card: bool, budget: u64, len: u64, live: usize) -> u64 {
+    if !adaptive { return HEAP; }
+    if card && crate::cardmem::compact_budget(budget) {
+        return if len <= (8 << 20) { 32 << 20 } else { 64 << 20 };
+    }
+    match (card, live) {
+        (false, 0) if len <= 8 << 20 => 32 << 20,
+        (_, 0 | 1) => 64 << 20,
+        _ => HEAP,
+    }
 }
 
 /// Where a buffer's memory is and how it is reached.
@@ -135,60 +141,50 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
-/// offset. Taken from the fullest heap with a free piece that long (module
-/// comment, "Heaps go back"), first fit within it; a heap is made when none
-/// has room.
-///
-/// `POOLS` protects the table only: the heap is made with no lock held, so
-/// that a creation (a driver call of 128 MiB) never holds up the buffers the
-/// host gives back ([`put_back`]) or another take that finds room. The made
-/// heap is then installed under the lock, in a free number looked for again
-/// (one may have been released meanwhile), with its first piece cut from it.
-/// A heap is in `POOLS` only once installed, so nothing cuts from it or
-/// releases it before. Two takes short of room at once make a heap each; one
-/// that empties goes by the rule for empty heaps, as any other.
+// Called with POOLS held. A heap with too few free bytes cannot contain
+// the requested interval. For mixed sizes, fill live heaps before spares.
+impl Pool {
+    fn reuse(&mut self, len: u64, adaptive: bool) -> Option<(ID3D12Heap, usize, u64)> {
+        let mut best: Option<(bool, u64, usize, u64, u64)> = None;
+        for (i, entry) in self.heaps.iter().enumerate() {
+            let Some(h) = entry else { continue };
+            let key = (adaptive && h.empty(), h.free_bytes);
+            if h.free_bytes < len || best.is_some_and(|b| key >= (b.0, b.1)) { continue; }
+            let fit = if adaptive {
+                h.free.iter().filter(|&(_, &n)| n >= len).take(16).min_by_key(|&(_, &n)| n)
+            } else {
+                h.free.iter().find(|&(_, &n)| n >= len)
+            };
+            if let Some((&at, &n)) = fit {
+                best = Some((key.0, key.1, i, at, n));
+                if !key.0 && key.1 == len { break; }
+            }
+        }
+        let (_, _, i, at, n) = best?;
+        let h = self.heaps[i].as_mut()?;
+        h.free.remove(&at);
+        if n > len { h.free.insert(at + len, n - len); }
+        h.free_bytes -= len;
+        h.empty_since = None;
+        Some((h.heap.clone(), i, at))
+    }
+}
+
+/// Create outside the pool lock, then recheck for a concurrently returned
+/// piece. Only installed heaps contribute to the reserved byte counter.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     let budget = crate::cardmem::allocator_budget_hint();
-    let compact = crate::cardmem::compact_allocator() && kind == Kind::Card && crate::cardmem::compact_budget(budget);
-    {
+    let adaptive = if kind == Kind::Card { crate::cardmem::compact_allocator() }
+        else { crate::staging::opt_unified_enabled() };
+    let size = {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
-        let fullest = pool
-            .heaps
-            .iter()
-            .enumerate()
-            .filter_map(|(i, h)| {
-                let h = h.as_ref()?;
-                let (&at, &n) = if compact {
-                    // Bounded best-fit among eligible ranges; preserve large contiguous
-                    // ranges when possible without relocating any live allocation.
-                    h.free.iter().filter(|&(_, &n)| n >= len).take(16).min_by_key(|&(_, &n)| n)?
-                } else {
-                    h.free.iter().find(|&(_, &n)| n >= len)?
-                };
-                // With mixed heap sizes prefer a live heap over an empty
-                // spare, even if the spare is smaller in absolute bytes.
-                Some((compact && h.empty(), h.free_bytes, i, at, n))
-            })
-            .min_by_key(|&(empty, free, ..)| (empty, free));
-        if let Some((_, _, i, at, n)) = fullest
-            && let Some(h) = pool.heaps[i].as_mut()
-        {
-            h.free.remove(&at);
-            if n > len {
-                h.free.insert(at + len, n - len);
-            }
-            h.free_bytes -= len;
-            h.empty_since = None;
-            return Some((h.heap.clone(), i, at));
-        }
-        if pool.refused {
-            return None;
-        }
-    }
-    let size = heap_size(compact, kind == Kind::Card, budget, len);
+        if let Some(piece) = pool.reuse(len, adaptive) { return Some(piece); }
+        if pool.refused { return None; }
+        let live = pool.heaps.iter().flatten().count();
+        heap_size(adaptive, kind == Kind::Card, budget, len, live)
+    };
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: size,
         Properties: match kind {
@@ -218,6 +214,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let Some(heap) = made.ok().and(heap) else {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
+        if let Some(piece) = pool.reuse(len, adaptive) { return Some(piece); }
         if !pool.refused {
             pool.refused = true;
             tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
@@ -225,7 +222,6 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         return None;
     };
     crate::made::at("heap of placed buffers", size);
-    crate::hostmem::heap_of_pieces(kind.place(), size);
     if kind == Kind::Card {
         OPT_CARD_CREATED.fetch_add(1, Ordering::Relaxed);
         OPT_CARD_CREATED_BYTES.fetch_add(size, Ordering::Relaxed);
@@ -238,6 +234,12 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let made = Heap { heap: heap.clone(), free, free_bytes: size - len, size, empty_since: None };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
+    if adaptive && let Some(piece) = pool.reuse(len, adaptive) {
+        // Release both local COM references after leaving the lock.
+        drop(pools);
+        return Some(piece);
+    }
+    crate::hostmem::heap_of_pieces(kind.place(), size);
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
             pool.heaps[i] = Some(made);
@@ -320,13 +322,14 @@ pub(crate) fn opt_trim_card_spare(system: u64, used: u64) {
     if !crate::cardmem::compact_allocator() { return; }
     let hint = crate::cardmem::allocator_budget_hint();
     let budget = if hint == 0 { system } else { system.min(hint) };
-    if !crate::cardmem::compact_budget(budget) || used < crate::cardmem::diagnostic_target(system) { return; }
+    let pressure = budget != 0 && used >= crate::cardmem::diagnostic_target(system);
+    let grace = if pressure { CARD_SPARE_AGE } else { OPT_SPARE_AGE };
     let released = {
         let Ok(mut pools) = POOLS.try_lock() else { return; };
         let now = Instant::now();
         let pool = &mut pools[Kind::Card as usize];
         pool.heaps.iter_mut().find(|entry| entry.as_ref().is_some_and(|h| {
-            can_trim(h.size, h.free_bytes, h.empty_since.map(|t| now.saturating_duration_since(t)), CARD_SPARE_AGE)
+            can_trim(h.size, h.free_bytes, h.empty_since.map(|t| now.saturating_duration_since(t)), grace)
         })).and_then(Option::take)
     };
     if let Some(heap) = released {
@@ -415,15 +418,72 @@ mod opt_unified_tests {
     #[test]
     fn compact_sizes_keep_alignment_and_fit_every_supported_piece() {
         for len in (STEP..=MOST).step_by(STEP as usize) {
-            let size = heap_size(true, true, 7 << 30, len);
-            assert!(size >= len && size.is_multiple_of(STEP));
+            for card in [false, true] {
+                for live in [0, 1, 2, 20] {
+                    for budget in [0, 7 << 30, 15 << 30] {
+                        let size = heap_size(true, card, budget, len, live);
+                        assert!(size >= len && size.is_multiple_of(STEP) && size <= HEAP);
+                        assert_eq!(heap_size(false, card, budget, len, live), HEAP);
+                    }
+                }
+            }
         }
-        assert_eq!(heap_size(true, true, 7 << 30, 8 << 20), 32 << 20);
-        assert_eq!(heap_size(true, true, 7 << 30, MOST), 64 << 20);
-        assert_eq!(heap_size(true, false, 7 << 30, MOST), HEAP);
-        assert_eq!(heap_size(false, true, 7 << 30, MOST), HEAP);
-        assert_eq!(heap_size(true, true, 0, MOST), HEAP);
-        assert_eq!(heap_size(true, true, 15 << 30, MOST), HEAP);
+        assert_eq!(heap_size(true, true, 7 << 30, 8 << 20, 5), 32 << 20);
+        assert_eq!(heap_size(true, true, 7 << 30, MOST, 5), 64 << 20);
+        assert_eq!(heap_size(true, true, 15 << 30, MOST, 2), HEAP);
+    }
+
+    // Run in a fresh process, as the allocator caches its settings once.
+    #[test]
+    #[ignore = "requires a D3D12 adapter and isolated allocator pools"]
+    fn device_pool_probe() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::*;
+        let mut device: Option<ID3D12Device> = None;
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap(); }
+        let device = device.unwrap();
+        let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory1().unwrap() };
+        let adapter: IDXGIAdapter3 = unsafe { factory.EnumAdapterByLuid(device.GetAdapterLuid()).unwrap() };
+        let usage = || unsafe {
+            let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info).unwrap();
+            info.CurrentUsage
+        };
+        let mut group = D3D12_FEATURE_DATA_D3D12_OPTIONS9::default();
+        let mut heap = D3D12_FEATURE_DATA_D3D12_OPTIONS11::default();
+        unsafe {
+            device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS9, (&raw mut group).cast(), size_of_val(&group) as u32).unwrap();
+            device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS11, (&raw mut heap).cast(), size_of_val(&heap) as u32).unwrap();
+            let name = adapter.GetDesc1().unwrap().Description;
+            println!("adapter={} atomic64_group={} atomic64_heap={}", String::from_utf16_lossy(&name).trim_end_matches(char::from(0)),
+                group.AtomicInt64OnGroupSharedSupported.as_bool(), heap.AtomicInt64OnDescriptorHeapResourceSupported.as_bool());
+        }
+        crate::cardmem::publish_allocator_budget(15 << 30);
+        let before = usage();
+        let mut bytes = [0; 4];
+        for (kind, len) in [(Kind::Card, 4 << 20), (Kind::Upload, 4 << 20), (Kind::ReadBack, 1 << 20), (Kind::Shared, 16 << 20)] {
+            let (heap, i, at) = take(&device, kind, len).expect("create heap");
+            bytes[kind as usize] = unsafe { heap.GetDesc() }.SizeInBytes;
+            let (_, j, b) = take(&device, kind, STEP).unwrap();
+            assert_eq!((i, at, b), (j, 0, len));
+            put_back(kind as usize, i, at, len);
+            put_back(kind as usize, i, b, STEP);
+            let pools = pools();
+            let spare = pools[kind as usize].heaps[i].as_ref().unwrap();
+            assert!(spare.empty());
+            assert_eq!(spare.free.len(), 1);
+        }
+        println!("heap_bytes={bytes:?} dxgi_local_delta={}", usage().saturating_sub(before));
+        assert_eq!(bytes[0], if crate::cardmem::compact_allocator() { 64 } else { 128 } << 20);
+        assert_eq!(bytes[1..].iter().sum::<u64>(), if crate::staging::opt_unified_enabled() { 128 } else { 384 } << 20);
+    }
+
+    #[test]
+    fn sparse_pool_reservations() {
+        let requests = [(true, 4 << 20), (false, 4 << 20), (false, 1 << 20), (false, 16 << 20)];
+        let total = |mode| requests.iter().map(|&(card, n)| heap_size(mode, card, 15 << 30, n, 0)).sum::<u64>();
+        assert_eq!(total(false), 512 << 20);
+        assert_eq!(total(true), 192 << 20);
     }
 }
 

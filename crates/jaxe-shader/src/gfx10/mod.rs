@@ -16,6 +16,11 @@
 
 mod fields;
 mod opcodes;
+mod operation;
+pub(crate) use operation::Operation;
+pub(crate) use fields::salu_dwords;
+mod semantics;
+pub(crate) use semantics::{BranchSource, Comparison, CompareSource, CompareType, ExecWrite, MaskBackend, MaskLogic, Relation};
 mod sp3;
 
 pub use fields::{Cache, Dpp, Fields, NULL, Operand, Sdwa, Valu};
@@ -61,7 +66,12 @@ pub struct Instruction {
 impl Instruction {
     /// AMD's name for the opcode, if it is in our table.
     pub fn name(&self) -> Option<&'static str> {
-        name(self.encoding, self.opcode)
+        self.operation().mnemonic()
+    }
+
+    /// Canonical typed opcode, retaining encoding and modifiers separately.
+    pub(crate) fn operation(&self) -> Operation {
+        operation(self.encoding, self.opcode)
     }
 }
 
@@ -120,8 +130,11 @@ pub(crate) fn control<'a>(
     before: impl Fn(usize) -> Option<&'a Instruction>,
 ) -> Result<Flow, ShaderError> {
     Ok(match flow(inst, inst.offset + 4 * inst.words.len(), len)? {
-        Flow::Stop if inst.name() == Some("s_setpc_b64") => {
+        Flow::Stop if inst.operation() == Operation::SSetpcB64 => {
             far_jump(before, inst, len)?.map_or(Flow::Stop, Flow::Jump)
+        }
+        Flow::Next if inst.operation()==Operation::SSwappcB64 => {
+            local_long_call(before,inst,len).map_or(Flow::Next,Flow::Branch)
         }
         flow => flow,
     })
@@ -135,18 +148,47 @@ fn flow(inst: &Instruction, next: usize, len: usize) -> Result<Flow, ShaderError
             .filter(|&t| t < len)
             .ok_or(isa(inst.offset, "branch target outside the code"))
     };
-    Ok(match (inst.encoding, inst.name().unwrap_or("")) {
+    Ok(match (inst.encoding, inst.operation()) {
         (
             Encoding::Sopp,
-            "s_endpgm" | "s_endpgm_saved" | "s_endpgm_ordered_ps_done" | "s_code_end",
+            Operation::SEndpgm | Operation::SEndpgmSaved | Operation::SEndpgmOrderedPsDone | Operation::SCodeEnd,
         ) => Flow::Stop,
-        (Encoding::Sopp, "s_branch") => Flow::Jump(target()?),
-        (Encoding::Sopp, name) if name.starts_with("s_cbranch_") => Flow::Branch(target()?),
-        (Encoding::Sopk, "s_call_b64") => Flow::Branch(target()?),
+        (Encoding::Sopp, Operation::SBranch) => Flow::Jump(target()?),
+        (Encoding::Sopp, op) if op.branch_condition().is_some() => Flow::Branch(target()?),
+        (Encoding::Sopp, Operation::SCbranchCdbgsys | Operation::SCbranchCdbguser | Operation::SCbranchCdbgsysOrUser | Operation::SCbranchCdbgsysAndUser) => {
+            // The translated runtime does not install a guest debug handler;
+            // COND_DBG_SYS and COND_DBG_USER are both clear in this context.
+            Flow::Next
+        },
+        (Encoding::Sopk, Operation::SCallB64) => Flow::Branch(target()?),
         // Indirect jump; `decode` resolves the compiler's far-jump form.
-        (Encoding::Sop1, "s_setpc_b64") => Flow::Stop,
+        (Encoding::Sop1, Operation::SSetpcB64) => Flow::Stop,
         _ => Flow::Next,
     })
+}
+
+/// Recognize an exact PC-relative long-call sequence, without interpreting an
+/// external vertex-fetch pointer as code. IR construction additionally proves
+/// that no branch enters the sequence after GETPC.
+fn local_long_call<'a>(before:impl Fn(usize)->Option<&'a Instruction>,call:&Instruction,len:usize)->Option<usize> {
+    let n=call.words[0]&0xff;
+    let d=call.words[0]>>16&0x7f;
+    if n>=105||d>=105||n&1!=0||d&1!=0||n==d{return None;}
+    let adjacent=|at|before(at).filter(|i|i.offset+4*i.words.len()==at);
+    let high=adjacent(call.offset)?;
+    let low=adjacent(high.offset)?;
+    let get=adjacent(low.offset)?;
+    if get.operation()!=Operation::SGetpcB64||get.words[0]>>16&0x7f!=n||get.words.len()!=1{return None;}
+    if low.words.len()!=2||low.words[0]>>16&0x7f!=n||low.words[0]&0xff!=n||low.words[0]>>8&0xff!=255{return None;}
+    let (high_op,sign)=match low.operation(){
+        Operation::SAddU32=>(Operation::SAddcU32, i64::from(low.words[1] as i32)),
+        Operation::SSubU32=>(Operation::SSubbU32,-i64::from(low.words[1] as i32)),
+        _=>return None,
+    };
+    let high_src=if low.words[1]>>31!=0 {193}else{128};
+    if high.operation()!=high_op||high.words.len()!=1||high.words[0]>>16&0x7f!=n+1||
+        high.words[0]&0xff!=n+1||high.words[0]>>8&0xff!=high_src{return None;}
+    usize::try_from(get.offset as i64+4+sign).ok().filter(|&t|t<len&&t%4==0)
 }
 
 /// Resolves the far jump compilers emit beyond the reach of a branch offset:
@@ -171,16 +213,16 @@ fn far_jump<'a>(
         }
         let w = prev.words[0];
         let (sdst, ssrc0, ssrc1) = ((w >> 16) & 0x7F, w & 0xFF, (w >> 8) & 0xFF);
-        match (prev.encoding, prev.name()) {
-            (Encoding::Sop2, Some(op @ ("s_add_u32" | "s_sub_u32")))
+        match (prev.encoding, prev.operation()) {
+            (Encoding::Sop2, op @ (Operation::SAddU32 | Operation::SSubU32))
                 if sdst == n && ssrc0 == n && ssrc1 == 0xFF && delta.is_none() =>
             {
                 // The low dword of a signed 64-bit offset: a backward jump
                 // adds a negative one (its high dword is -1).
                 let literal = i64::from(prev.words[1] as i32);
-                delta = Some(if op == "s_add_u32" { literal } else { -literal });
+                delta = Some(if op == Operation::SAddU32 { literal } else { -literal });
             }
-            (Encoding::Sop1, Some("s_getpc_b64")) if sdst == n => {
+            (Encoding::Sop1, Operation::SGetpcB64) if sdst == n => {
                 let Some(delta) = delta else { break };
                 // s_getpc_b64 yields the address of the instruction after it.
                 return usize::try_from(prev.offset as i64 + 4 + delta)
@@ -211,19 +253,8 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
             0x3F => (Encoding::Vop1, (w >> 9) & 0xFF, 1 + extra),
             0x3E => (Encoding::Vopc, (w >> 17) & 0xFF, 1 + extra),
             op => {
-                let mk_ak = name(Encoding::Vop2, op as u16).is_some_and(|n| {
-                    matches!(
-                        n,
-                        "v_madmk_f32"
-                            | "v_madak_f32"
-                            | "v_fmamk_f32"
-                            | "v_fmaak_f32"
-                            | "v_madmk_f16"
-                            | "v_madak_f16"
-                            | "v_fmamk_f16"
-                            | "v_fmaak_f16"
-                    )
-                });
+                let mk_ak = matches!(operation(Encoding::Vop2, op as u16),
+                    Operation::VMadmkF32 | Operation::VMadakF32 | Operation::VFmamkF32 | Operation::VFmaakF32 | Operation::VFmamkF16 | Operation::VFmaakF16);
                 (Encoding::Vop2, op, 1 + extra.max(usize::from(mk_ak)))
             }
         }
@@ -239,7 +270,7 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
             0x17F => (Encoding::Sopp, (w >> 16) & 0x7F, 1),
             _ if w >> 28 == 0b1011 => {
                 let op = (w >> 23) & 0x1F;
-                let imm32 = name(Encoding::Sopk, op as u16) == Some("s_setreg_imm32_b32");
+                let imm32 = operation(Encoding::Sopk, op as u16) == Operation::SSetregImm32B32;
                 (Encoding::Sopk, op, 1 + usize::from(imm32))
             }
             _ => (
@@ -290,7 +321,7 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
     })
 }
 
-fn name(encoding: Encoding, opcode: u16) -> Option<&'static str> {
+fn operation(encoding: Encoding, opcode: u16) -> Operation {
     use opcodes as t;
     let (table, op) = match encoding {
         Encoding::Sop2 => (t::SOP2, opcode),
@@ -315,7 +346,7 @@ fn name(encoding: Encoding, opcode: u16) -> Option<&'static str> {
         Encoding::Mubuf => (t::MUBUF, opcode),
         Encoding::Mtbuf => (t::MTBUF, opcode),
         Encoding::Mimg => (t::MIMG, opcode),
-        Encoding::Exp => return Some("exp"),
+        Encoding::Exp => return Operation::Exp,
         Encoding::Flat => (t::FLAT, opcode),
         Encoding::Global => (t::GLOBAL, opcode),
         Encoding::Scratch => (t::SCRATCH, opcode),
@@ -323,9 +354,40 @@ fn name(encoding: Encoding, opcode: u16) -> Option<&'static str> {
     table
         .binary_search_by_key(&op, |&(o, _)| o)
         .ok()
-        .map(|i| table[i].1)
+        .map_or(Operation::Unknown, |i| table[i].1)
 }
 
 fn isa(offset: usize, reason: &'static str) -> ShaderError {
     ShaderError::Isa { offset, reason }
+}
+
+#[cfg(test)]
+mod typed_opcode_tests {
+    use super::*;
+    #[test]
+    fn canonical_operations_preserve_aliases_and_unknowns() {
+        assert_eq!(operation(Encoding::Sop2, 0), Operation::SAddU32);
+        assert_eq!(operation(Encoding::Sop2, 0).mnemonic(), Some("s_add_u32"));
+        assert_eq!(operation(Encoding::Sopp, 1), Operation::SEndpgm);
+        assert_eq!(operation(Encoding::Exp, 0), Operation::Exp);
+        assert_eq!(operation(Encoding::Sop2, u16::MAX), Operation::Unknown);
+        for op in 0..0x100 {
+            assert_eq!(operation(Encoding::Vop3, op), operation(Encoding::Vopc, op));
+        }
+        for op in 0..0x40 {
+            assert_eq!(operation(Encoding::Vop3, 0x100 + op), operation(Encoding::Vop2, op));
+        }
+        for op in 0..0x80 {
+            assert_eq!(operation(Encoding::Vop3, 0x180 + op), operation(Encoding::Vop1, op));
+        }
+    }
+    #[test]
+    fn every_table_entry_has_a_roundtrip_identity() {
+        for table in [opcodes::SOP2, opcodes::SOPK, opcodes::SOP1, opcodes::SOPC, opcodes::SOPP, opcodes::SMEM, opcodes::VOP2, opcodes::VOP1, opcodes::VOPC, opcodes::VOP3, opcodes::VOP3P, opcodes::VINTRP, opcodes::DS, opcodes::MUBUF, opcodes::MTBUF, opcodes::MIMG, opcodes::FLAT, opcodes::GLOBAL, opcodes::SCRATCH] {
+            assert!(table.windows(2).all(|w| w[0].0 < w[1].0));
+            for &(_, op) in table {
+                assert_eq!(Operation::from_mnemonic(op.mnemonic().unwrap()), op);
+            }
+        }
+    }
 }

@@ -183,6 +183,7 @@ pub const USER_QUAD_MASK: u32 = 0x109;
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
     pub const DOUBLES: u64 = 1 << 2;
+    pub const DOUBLE_EXTENSIONS: u64 = 1 << 6;
     /// ForceEarlyDepthStencil (no `SFI0` bit).
     pub const EARLY_DEPTH: u64 = 1 << 3;
     pub const STENCIL_REF: u64 = 1 << 11;
@@ -191,6 +192,7 @@ pub(crate) mod flags {
     pub const BARYCENTRICS: u64 = 1 << 22;
     pub const INT64: u64 = 1 << 20;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
+    pub const ATOMIC_SHARED64: u64 = 1 << 28;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
     /// Inline ray queries (`crate::emit::sites`).
     pub const RAYTRACING_TIER_1_1: u64 = 1 << 25;
@@ -295,6 +297,7 @@ pub(crate) struct Shader {
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
     lds: Option<V>,
+    lds64: Option<V>,
     main: V,
     pub entry: usize,
 }
@@ -381,6 +384,7 @@ impl Shader {
             wave_size: None,
             lds_dwords: 0,
             lds: None,
+            lds64: None,
             main,
             entry,
         }
@@ -422,6 +426,15 @@ impl Shader {
         self.lds = Some(g);
         g
     }
+
+    /// A different representation of the same guest allocation. Never emit
+    /// a shader that references both globals: they would not alias.
+    pub fn lds_wide(&mut self)->V {
+        if let Some(g)=self.lds64{return g;}
+        let ty=self.m.int(64);let arr=self.m.array(self.lds_dwords/2,ty);
+        let g=self.m.global("lds64",arr,3);self.lds64=Some(g);g
+    }
+    pub fn mixed_lds_layout(&self)->bool {self.lds.is_some() && self.lds64.is_some()}
 
     /// Calls `dx.op.<name>` (class and overload) with `opcode` and `args`.
     pub fn op(
@@ -663,7 +676,7 @@ impl Shader {
         // hold different indices without the mark) have every non-constant index marked.
         let nonuniform = nonuniform
             || (!matches!(index, V::Const(_)) && super::lower::heap_nonuniform_here());
-        let index = if super::lower::heap_first_lane()
+        let index = if super::lower::heap_first_lane_here()
             && self.pixel
             && !nonuniform
             && !matches!(index, V::Const(_))
@@ -779,11 +792,14 @@ impl Shader {
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
+                (flags::DOUBLES, used.doubles),
+                (flags::DOUBLE_EXTENSIONS, used.double_extensions),
                 (flags::INT64, used.int64),
                 (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
                 (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
+                (flags::ATOMIC_SHARED64,used.shared_atomic64),
             ] {
                 if !used {
                     self.flags &= !flag;
@@ -1117,6 +1133,9 @@ impl Shader {
         if self.flags & flags::DOUBLES != 0 {
             features |= 0x1;
         }
+        if self.flags & flags::DOUBLE_EXTENSIONS != 0 {
+            features |= 0x20;
+        }
         if self.flags & flags::STENCIL_REF != 0 {
             features |= 0x200;
         }
@@ -1144,6 +1163,7 @@ impl Shader {
         if self.flags & flags::ATOMIC_TYPED64 != 0 {
             features |= 0x40_0000;
         }
+        if self.flags & flags::ATOMIC_SHARED64 != 0 { features |= 0x80_0000; }
         if self.flags & flags::ATOMIC_HEAP64 != 0 {
             features |= 0x1000_0000;
         }

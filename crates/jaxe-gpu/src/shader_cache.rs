@@ -30,6 +30,8 @@ static MISSES: AtomicU64 = AtomicU64::new(0);
 static EXEC_SELECTED: AtomicU64 = AtomicU64::new(0);
 static V5_SELECTED: AtomicU64 = AtomicU64::new(0);
 static LEGACY_HITS: AtomicU64 = AtomicU64::new(0);
+static INCREMENTAL_HITS: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn incremental_hits() -> u64 { INCREMENTAL_HITS.load(Ordering::Relaxed) }
 pub(crate) fn execution_selected() -> u64 { EXEC_SELECTED.load(Ordering::Relaxed) }
 pub(crate) fn execution_v5_selected() -> u64 { V5_SELECTED.load(Ordering::Relaxed) }
 pub(crate) fn legacy_hits() -> u64 { LEGACY_HITS.load(Ordering::Relaxed) }
@@ -57,21 +59,38 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `JAXE_` switch a translation reads, `jaxe_shader::SWITCHES`).
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
-    BUILD.get_or_init(|| build_key(false, false, false))
+    BUILD.get_or_init(|| build_key(false, false, false, false, None))
 }
 fn legacy_build() -> Option<&'static [u8; 32]> {
     static LEGACY: OnceLock<Option<[u8; 32]>> = OnceLock::new();
-    LEGACY.get_or_init(|| compat::enabled().then(|| build_key(true, false, false))).as_ref()
+    LEGACY.get_or_init(|| compat::enabled().then(|| build_key(true, false, false, false, None))).as_ref()
 }
 fn previous_build() -> Option<&'static [u8; 32]> {
     static PREVIOUS: OnceLock<Option<[u8; 32]>> = OnceLock::new();
-    PREVIOUS.get_or_init(|| compat::enabled().then(|| build_key(false, true, false))).as_ref()
+    PREVIOUS.get_or_init(|| compat::enabled().then(|| build_key(false, true, false, false, None))).as_ref()
 }
 fn preview23_build() -> Option<&'static [u8; 32]> {
     static PREVIEW23: OnceLock<Option<[u8; 32]>> = OnceLock::new();
-    PREVIEW23.get_or_init(|| compat::enabled().then(|| build_key(false, false, true))).as_ref()
+    PREVIEW23.get_or_init(|| compat::enabled().then(|| build_key(false, false, true, false, None))).as_ref()
 }
-fn build_key(legacy: bool, previous: bool, preview23: bool) -> [u8; 32] {
+// Previous keys are computed once, without retaining another full copy of
+// the lowerer's source text in every running process.
+struct PreviousKeys {
+    p75: [u8; 32],
+    p74: [u8; 32],
+}
+fn incremental_build() -> Option<&'static PreviousKeys> {
+    static KEY: OnceLock<Option<PreviousKeys>> = OnceLock::new();
+    KEY.get_or_init(|| {
+        if !compat::incremental_enabled() { return None; }
+        let old = compat::preview75_lower()?;
+        Some(PreviousKeys {
+            p75: build_key(false, false, false, false, Some(&old)),
+            p74: build_key(false, false, false, true, None),
+        })
+    }).as_ref()
+}
+fn build_key(legacy: bool, previous: bool, preview23: bool, incremental: bool, p75: Option<&str>) -> [u8; 32] {
         let limit = jaxe_shader::emit::loop_limit();
         if limit != jaxe_shader::emit::DEFAULT_LOOP_LIMIT {
             tracing::info!(
@@ -81,7 +100,7 @@ fn build_key(legacy: bool, previous: bool, preview23: bool) -> [u8; 32] {
         }
         let mut hash = blake3::Hasher::new();
         for source in jaxe_shader::sources().iter().copied()
-            .map(|source| if preview23 { compat::preview23_shader_source(source) } else if previous { compat::previous_shader_source(source) } else { compat::shader_source(source, legacy) })
+            .map(|source| if let Some(old) = p75 { compat::preview75_shader_source(source, old) } else if incremental { compat::preview74_shader_source(source) } else if preview23 { compat::preview23_shader_source(source) } else if previous { compat::previous_shader_source(source) } else { compat::shader_source(source, legacy) })
             .chain([if preview23 { compat::preview23_cache_source() } else if previous { compat::previous_cache_source() } else { compat::cache_source(legacy) }]) {
             hash.update(&(source.len() as u64).to_le_bytes());
             hash.update(source.as_bytes());
@@ -164,6 +183,7 @@ fn translation(
             if selected { None } else { legacy_build() },
             if selected { None } else { previous_build() },
             if v5 { None } else { preview23_build() },
+            incremental_build(),
             jaxe_shader::emit::host_uses_wave32(),
             jaxe_shader::emit::differs_by_diagnostics(container),
             &jaxe_shader::emit::rules_for(container),
@@ -177,14 +197,17 @@ fn translation(
 /// The cache entry's converter: the build, host wave mode, diagnostics mark,
 /// rules and container in ([`KEYED`] bytes before the container), the encoded
 /// translation out. `ran` tells a miss from a hit.
-struct Translate<F> {
+struct Translate<'a, F> {
     /// The converter's name: the translation or its quad mask variant.
     id: &'static str,
     translate: F,
     ran: AtomicBool,
+    promoted: AtomicBool,
+    cache: &'a Cache,
+    incremental: Option<&'static PreviousKeys>,
 }
 
-impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
+impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<'_, F> {
     fn id(&self) -> &'static str {
         self.id
     }
@@ -193,6 +216,28 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         2
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
+        // Current namespace is checked by Cache before convert is called.
+        // The new code changes masked Wave64 compute reductions. Only
+        // unchanged programs may use a previous namespace. On a miss,
+        // avoid parsing a container until an old entry actually exists.
+        if let Some(keys) = self.incremental {
+            let mut previous = input.to_vec();
+            for (key, needs_scratch_check) in [(&keys.p75, false), (&keys.p74, true)] {
+                if needs_scratch_check && input[34..KEYED] != [0u8; 32] { continue; }
+                previous[..32].copy_from_slice(key);
+                let path = self.cache.path_for(&CacheKey::new(self, &previous));
+                let Ok(bytes) = std::fs::read(path) else { continue; };
+                let container = &input[KEYED..];
+                if compat::unaffected_by_sparse_sum(container)
+                    && (!needs_scratch_check || compat::scratch_independent(container))
+                    && decode(&bytes).is_some_and(|shader| compat::unpacked_signatures(&shader.dxil))
+                {
+                    self.promoted.store(true, Ordering::Relaxed);
+                    return Ok(bytes);
+                }
+            }
+        }
+        self.promoted.store(false, Ordering::Relaxed);
         self.ran.store(true, Ordering::Relaxed);
         let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
         let _zone = jaxe_tracy::zone!("shader cache: encode");
@@ -217,6 +262,7 @@ fn cached(
     legacy: Option<&[u8; 32]>,
     previous: Option<&[u8; 32]>,
     preview23: Option<&[u8; 32]>,
+    incremental: Option<&'static PreviousKeys>,
     wave32: bool,
     diagnostics: bool,
     rules: &[u8; 32],
@@ -229,6 +275,9 @@ fn cached(
         id,
         translate,
         ran: AtomicBool::new(false),
+        promoted: AtomicBool::new(false),
+        cache,
+        incremental,
     };
     // The Preview 18 translator produced a valid equivalent program.
     // Read old entries only; never generate or remove anything in that namespace.
@@ -258,6 +307,9 @@ fn cached(
                 (&HITS, "from the cache")
             };
             counter.fetch_add(1, Ordering::Relaxed);
+            if converter.promoted.load(Ordering::Relaxed) {
+                INCREMENTAL_HITS.fetch_add(1, Ordering::Relaxed);
+            }
             tracing::trace!(path = %path.display(), "shader cache: {what}");
             return Ok(shader);
         }

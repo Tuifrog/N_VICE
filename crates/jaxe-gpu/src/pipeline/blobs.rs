@@ -374,10 +374,28 @@ fn on_disk(name: &str) -> bool {
     entries().is_some_and(|dir| std::fs::metadata(path_of(&dir, name)).is_ok_and(|m| m.len() > HEADER as u64))
 }
 
+// Keep the checked disk allocation intact until the driver returns. A
+// promoted entry shares that allocation with the writer. Fresh driver blobs
+// have no file header and still require one copy out of ID3DBlob.
+#[derive(Clone)]
+enum Payload {
+    Disk(Arc<Vec<u8>>),
+    Fresh(Arc<[u8]>),
+}
+impl std::ops::Deref for Payload {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Disk(bytes) => &bytes[HEADER..],
+            Self::Fresh(bytes) => bytes,
+        }
+    }
+}
+
 /// What [`read`] found for a pipeline.
 enum Found {
     /// The host's blob.
-    Blob(Arc<[u8]>),
+    Blob(Payload),
     /// No entry.
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
@@ -396,12 +414,12 @@ fn read(name: &str) -> Found {
 // Both tiers share the same upstream key and integrity checks. A matching
 // key/hash is not evidence of adapter compatibility; only create(Some(...))
 // succeeding establishes that for the current pipeline/device.
-fn decode_entry(bytes: &[u8]) -> Found {
+fn decode_entry(bytes: Vec<u8>) -> Found {
     let whole = bytes.len() > HEADER
         && &bytes[..8] == TAG
         && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
         && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
-    if whole { Found::Blob(Arc::from(&bytes[HEADER..])) } else { Found::Damaged }
+    if whole { Found::Blob(Payload::Disk(Arc::new(bytes))) } else { Found::Damaged }
 }
 
 fn read_entry(dir: &Path, name: &str) -> Found {
@@ -411,7 +429,7 @@ fn read_entry(dir: &Path, name: &str) -> Found {
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
-        Ok(bytes) => decode_entry(&bytes),
+        Ok(bytes) => decode_entry(bytes),
     };
     COUNTS.read.add(began.elapsed());
     found
@@ -556,7 +574,7 @@ pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 
 /// Blobs handed to the writer and not on disk yet, by name: a second
 /// pipeline of the same name meanwhile is given this one.
-static QUEUED: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
+static QUEUED: Mutex<Option<HashMap<String, Payload>>> = Mutex::new(None);
 // Charge the payload once (map/channel share its Arc). Bound queued payloads,
 // not driver allocations or the transient blob held by each producer.
 static QUEUED_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -594,6 +612,35 @@ pub(super) fn skip_warm(name: &str, kind: &str) -> bool {
     } else {
         false
     }
+}
+
+// A repeat offline warm does not need to instantiate an already persisted
+// compute PSO. Unlike the legacy graphics warm, require the full integrity
+// check and a driver-scoped namespace; never trust a mere file length or a
+// queued (not yet persisted) payload. Actual gameplay still asks the driver.
+static OFFLINE_COMPUTE_REUSED: AtomicU64 = AtomicU64::new(0);
+pub(super) fn offline_compute_reused() -> u64 { OFFLINE_COMPUTE_REUSED.load(Relaxed) }
+pub(super) fn offline_compute_reuse_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| !crate::pix::capturing() && native_driver_key().is_some()
+        && !std::env::var_os("N_VICE_OFFLINE_REVALIDATE").is_some_and(|v| v == "1"))
+}
+fn offline_compute_allowed(offline: bool, warm: bool, scoped: bool) -> bool {
+    offline && warm && scoped
+}
+pub(super) fn skip_offline_compute(name: &str) -> bool {
+    let offline = super::make::offline_precompile();
+    let warm = warming();
+    let scoped = offline && warm && offline_compute_reuse_enabled();
+    if !offline_compute_allowed(offline, warm, scoped) {
+        return false;
+    }
+    let Some(dir) = entries() else { return false; };
+    if !matches!(read_entry(&dir, name), Found::Blob(_)) { return false; }
+    WARMING.set((true, true));
+    OFFLINE_COMPUTE_REUSED.fetch_add(1, Relaxed);
+    PASSED_OVER.fetch_add(1, Relaxed);
+    true
 }
 
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
@@ -702,7 +749,7 @@ pub(crate) fn pipeline(
     let blob = unsafe { pso.GetCachedBlob() }.map(|blob| {
         // SAFETY: the blob's own bytes, alive until it is released.
         let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
-        Arc::<[u8]>::from(bytes)
+        Payload::Fresh(Arc::<[u8]>::from(bytes))
     });
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
@@ -724,13 +771,13 @@ pub(crate) fn pipeline(
 enum Job {
     /// An entry: written unless one is there already, or over it
     /// (`replace`: the one there was refused or damaged).
-    Entry { name: String, blob: Arc<[u8]>, replace: bool },
+    Entry { name: String, blob: Payload, replace: bool },
     /// The list of the title's creations, and the counts' line after it.
     Created,
 }
 
 /// Hands `blob` to the writer.
-fn queue(name: &str, blob: Arc<[u8]>, replace: bool, wait_for_space: bool) -> bool {
+fn queue(name: &str, blob: Payload, replace: bool, wait_for_space: bool) -> bool {
     let size = blob.len() as u64;
     let limit = queue_limit();
     let began = Instant::now();
@@ -990,21 +1037,45 @@ mod opt_cache_tests {
         }
     }
     #[test]
+    fn driver_and_promotion_share_checked_file_bytes() {
+        let data = vec![0x97; 1024*1024];
+        let mut file = header(&data).to_vec();
+        file.extend_from_slice(&data);
+        let ptr = file[HEADER..].as_ptr();
+        let Found::Blob(blob) = decode_entry(file) else { panic!("valid entry") };
+        let queued = blob.clone();
+        assert_eq!(blob.as_ptr(), ptr);
+        drop(blob);
+        assert_eq!(queued.as_ptr(), ptr);
+        assert_eq!(&*queued, &data);
+        assert_eq!(header(&queued), header(&data));
+    }
+    #[test]
+    fn compute_reuse_is_offline_warm_and_driver_scoped_only() {
+        for offline in [false,true] {
+            for warm in [false,true] {
+                for scoped in [false,true] {
+                    assert_eq!(offline_compute_allowed(offline,warm,scoped),offline && warm && scoped);
+                }
+            }
+        }
+    }
+    #[test]
     fn cache_header_validation() {
         let payload = b"synthetic test data, not a native PSO";
         let mut bytes = header(payload).to_vec();
         bytes.extend_from_slice(payload);
-        match decode_entry(&bytes) {
+        match decode_entry(bytes.clone()) {
             Found::Blob(blob) => assert_eq!(&*blob, payload),
             _ => panic!("valid payload rejected"),
         }
-        assert!(matches!(decode_entry(&bytes[..HEADER - 1]), Found::Damaged));
-        assert!(matches!(decode_entry(&header(&[])), Found::Damaged));
+        assert!(matches!(decode_entry(bytes[..HEADER - 1].to_vec()), Found::Damaged));
+        assert!(matches!(decode_entry(header(&[]).to_vec()), Found::Damaged));
         bytes[HEADER] ^= 1;
-        assert!(matches!(decode_entry(&bytes), Found::Damaged));
+        assert!(matches!(decode_entry(bytes.clone()), Found::Damaged));
         bytes[HEADER] ^= 1;
         bytes[0] ^= 1;
-        assert!(matches!(decode_entry(&bytes), Found::Damaged));
+        assert!(matches!(decode_entry(bytes.clone()), Found::Damaged));
     }
     #[test]
     fn legacy_error_policy() {

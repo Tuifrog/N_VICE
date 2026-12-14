@@ -1,72 +1,38 @@
-# N_VICE
+# N_VICE · Preview 76.2
 
-Development preview 0.6.0-preview.28. Unofficial fork of JAXE. Licensed under GPL-3.0-or-later; see LICENSE, README.upstream.md and third-party notices. Use synthetic or authorized workloads. Historical development reports remain in prior source archives.
+Camada de compatibilidade para Windows x64 baseada no [JAXE](README.upstream.md). Esta versão busca reduzir o consumo de RAM e as pausas na primeira utilização dos pipelines, mantendo os parâmetros gráficos do usuário.
 
-## Build (Windows x64 / MSVC)
+## O que mudou
 
-Install the Rust toolchain specified in rust-toolchain.toml, Visual Studio C++ tools, Windows SDK and DXC. From the project root:
+- O núcleo antecipa até 512 pipelines com base no histórico de espera. Com histórico suficiente, prioriza as combinações já usadas e reduz a compilação em segundo plano.
+- Pipelines com estados gráficos idênticos compartilham memória. A leitura do cache reaproveita o índice e evita cópias de registros já gravados.
+- A aba **Desempenho** mostra o percentual de quadros dentro de 33,33 ms, o pior 1% low por janela de cinco segundos e as pausas de pelo menos 100 ms.
+
+## Resultados
+
+O teste de leitura do cache usou 88.563 registros e 169.806 referências, com quatro execuções por versão. As referências coincidiram em todas as execuções.
+
+| Mediana | Preview 76.1 | Preview 76.2 |
+| --- | ---: | ---: |
+| Pico de RAM residente | 364,7 MiB | 266,3 MiB |
+| Tempo de leitura e resolução | 1.393 ms | 1.339 ms |
+
+A redução de **27% no pico de RAM** foi medida nessa etapa. O consumo durante a partida ainda precisa ser medido. Na compilação local, 479 testes automatizados passaram. A Radeon RX 9060 XT confirmou os oito casos de precisão FP16 em Wave64.
+
+## Próximas melhorias
+
+- Validar a meta de **30 FPS mínimos** em cidades e deslocamentos rápidos, acompanhando o 1% low e as pausas em áreas inéditas.
+- Medir RAM e VRAM em sessões longas e em GPUs de 8 GB.
+- Corrigir três shaders de malha com saída acima de 32 KiB e validar a fidelidade de sombras, iluminação e texturas.
+
+## Compilação
+
+Com Rust, Visual Studio C++, SDK do Windows e DXC instalados, execute na raiz do projeto.
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\release\Build-N_VICE.ps1
-.\release\bin\N_VICE.exe opt-version
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\release\Build-N_VICE.ps1
 ```
 
-Expected identity: `JAXE_OPT_VERSION=0.6.0-preview.28`. Launch `release/N_VICE Launcher.cmd`. The bundled runtime DLLs and shader snapshots originate from the user-supplied binary JAXE v2026.12.06.13 archive. The executable is built locally; the build helper copies newly built replacement shaders. Original artwork is retained in assets/TG.webp and release/N_VICE.ico. Third-party licenses apply; verify redistribution rights before publishing. No original executable, saves or optional mod menu are bundled.
+Use uma instalação compatível com as DLLs do runtime. Abra **N_VICE Launcher.cmd** na pasta **release**. Preserve o cache e o arquivo **jaxe.ini**. O limite antigo de 256 pipelines passa para 512 na primeira abertura e pode ser ajustado depois.
 
-## Preview 15 — consolidated launcher and memory policy
-
-The launcher fixes Hybrid preparation, adaptive scheduling and queue control, native metadata/root reuse, early blob-only skip, cost history, legacy blob fallback and Mesh Pipeline Library. Retired INI values migrate to supported choices; old advanced switches cannot override those consolidated modes. The previous 8 GB test is no longer selected automatically from a saved INI: Automatic follows DXGI, while Tools > 8 GB budget test toggles a session-only diagnostic that requests 7168 MiB as a soft target, not a physical cap. Driver concurrency remains configurable up to four. Existing saves, caches and graphics choices are unchanged.
-
-Memory sharing offers Buffers only (new launcher default) and Safe (Off). The Rust core rejects all legacy texture-alias policies, including the former environment switch. Direct launches default to Safe. Buffers only still requires longer validation of resource coherency. The compact allocator remains available and uses bounded best-fit among eligible free ranges in its own buffer heaps; no live relocation, fence changes or new third-party allocator changes. Texture residency retains Intelligent/Auto and explicit cache-size choices. The original allocator remains a control option. No new documentation files were added.
-
-Compare Safe and Buffers only on identical authorized or synthetic workloads; check visual correctness, peak memory, frametime and allocator diagnostics. Actual physical 8 GiB support, texture heap defragmentation, full cross-queue barrier validation, and FPS gains are not established. Windows compilation and GPU validation are pending.
-
-## Preview 16 — IR optimizer V3
-
-Integer mask chains and equivalent integer comparisons are simplified with pass bit 128 (enabled by default). The optimizer reuses the dominator tree until the CFG changes and compacts instruction lists in place. Floating-point, wave and memory semantics are unchanged by the new pass. Existing `JAXE_SHADER_OPT=127` in Advanced switches selects the previous pass set for differential tests; unset or 255 selects all. The translation cache is keyed by the source and pass mask: old entries remain on disk, but changed translations must be compiled again.
-
-With the existing memory profiler enabled, `N_VICE_TRANSLATION_IR` records cumulative IR instruction counts, worker time for dominance, merge, prune and dead-code removal, rounds, tree builds and mask-chain rewrites. These are not GPU instruction counts or GPU execution time. Run `cargo test -p jaxe-shader --lib emit::bitcode::opt::tests` on the configured Windows Rust toolchain. Compare equivalent synthetic or authorized workloads; measure warm runs separately from cold runs. No memory-policy or launcher controls were changed.
-
-## Preview 18 — translation recovery
-
-The shader translator sources, cache encoder and fingerprint implementation are restored byte for byte from Preview 16. This deliberately withdraws Preview 17's new wave specialization and wave rewrite pass, rather than attempting to serve incompatible translations. Existing Preview 16 entries are eligible under the same host, settings, rules, features and cache directory; Preview 17 entries remain untouched. The native descriptor overflow checks from Preview 17 are retained. The runtime adaptive scheduler admits at most one additional background worker slot while rendering is actively waiting (already-running jobs are not interrupted and requested work remains eligible). The launcher drops the retired explicit 511/0x1ff mask, leaving other advanced settings unchanged. Use Tools > Compile Shaders if compatible entries are missing. IR merge changes and selective invalidation are deferred until an independently validated equivalence/cache strategy exists. No new configuration controls. Windows build and GPU tests pending.
-
-## Preview 19 — translation performance / 30 FPS target
-
-Merge now shortens replacement chains and uses single-entry hash table lookups; it does not introduce new shader rewrites. The DXIL cache tries compatible Preview 16/18 entries read-only using the original full fingerprint inputs, then uses the new fingerprint for all new translations. The source guard fails closed if a reviewed file changes. Set `N_VICE_LEGACY_DXIL_READ=0` only for an isolated cold translation diagnostic; it also disables legacy metadata fingerprint reuse. The `.inc` files are required historical fingerprint inputs, not reports. The metadata format/analysis are unchanged. Cache conversions for the same missing key coalesce within a process/cache instance; distinct keys can proceed independently. New logs: `N_VICE_CACHE_COMPATIBILITY`, `N_VICE_CACHE_SINGLEFLIGHT`, `legacy_hits` in `N_VICE_TRANSLATION_CACHE`. The default Profile frame cap is 30 FPS (no new launcher setting; explicit frame rate settings retained). This is a cap, not a guarantee of sustained performance. Keep graphics settings unchanged for comparison. Windows compilation and GPU validation remain pending.
-
-## Preview 20 — command recording / 30 FPS target
-
-Elide identical topology, non-empty viewport and scissor commands only on the same host list generation, with no pending depth-plane pass. Fixed state is replayed after list cuts and foreign passes. Float comparisons are bit-exact. No descriptor, shader, synchronization, resource lifetime or graphics quality changes. `N_VICE_COMMAND_STATE` reports skipped calls per reporting interval. Advanced switch `N_VICE_FIXED_STATE_DEDUP=0` disables the optimization for an isolated comparison; no additional normal launcher option. Existing GPU timings (diagnostic) emits `N_VICE_GPU_EXECUTION` with measured zone totals per queue and top zones; queue times can overlap and do not represent a frame's critical path. Keep it Off for normal performance tests. Compare the same scene and settings, warm cache, with an uncapped diagnostic as well as the 30 FPS cap. Register pressure and descriptor coherence work remain pending. Windows compilation and GPU validation remain pending.
-
-## Preview 21 — copy submission scheduling
-
-Small disjoint copy batches bypass interval-map planning. Adjacent regions of the same upload and destination buffer within one original run are combined only with exact source/destination adjacency, equal class and checked arithmetic. The original run cuts, order, resource lifetimes and fences remain intact. Signal the copy queue after the last current upload batch, before remaining preparation; the existing wait path still signals later copies and checks the latest fence. `N_VICE_COPY_SCHEDULING` reports logical and recorded regions, merged regions, early signals, CPU preparation/recording time and wait counts. Advanced switch `N_VICE_COPY_SCHEDULING=0` restores the previous planning, recording and signal timing for controlled A/B tests. No shader/cache changes, new launcher options, frame clock changes or descriptor alignment changes. Compare identical authorized/synthetic workloads, with GPU timings off for FPS and on separately for queue gaps. Windows build and GPU validation pending.
-
-## Preview 22 — urban CPU preparation
-
-Reuse CPU-only descriptor fixup scratch vectors, iterate active vertex input slots in ascending order, and avoid table-list searches for other root kinds. No descriptor resolution or resource refresh is skipped. Copy span planning keeps up to eight merge keys inline, spilling only for longer ranges; reporting counters are aggregated by class per submitted run (the existing copy-scheduling diagnostic switch controls counter aggregation). New fields in `N_VICE_COPY_SCHEDULING`: `copy_class_atomic_updates` and `copy_class_atomic_updates_before`. Counters measure reporting overhead, not GPU copy work. No new launcher options, shader changes, cache fingerprint changes, fences or graphics quality changes. Windows compilation and GPU performance validation pending; compare identical urban workloads, with timings off and on in separate runs.
-
-## Preview 23 — selective native execution experiment
-
-Exact integer strength reduction (unsigned division/remainder and integer multiply by powers of two) and opposite logical-shift folding are enabled for three measured compute program hashes only, with the default optimization mask. No wave, floating-point, memory, or barrier changes. The cache bypasses older translations for those programs only; for other programs it reads the exact Preview 18 and Preview 22 namespaces under matching settings. `N_VICE_GPU_EXEC_V4=0` in Advanced switches disables the experiment and restores access to earlier entries without deleting any cache. New keys include this switch. `N_VICE_TRANSLATION_IR` adds execution_selected, execution_modules, execution_rewrites and execution_v4. No GPU performance gain is assumed: compare identical warm runs, profiling enabled separately. Windows compilation and driver validation pending.
-
-## Preview 24 — local lifetime scheduling
-
-A bounded, single-use i32 scheduling pass runs only for two measured compute hashes (915ed81ea580a276 and 2dc364df5d3278b8), with no memory, wave, call or barrier motion. This is an IR lifetime proxy, not a physical register measurement. Preview 23 fingerprint inputs are retained for unaffected programs. `N_VICE_GPU_EXEC_V5=0` in Advanced switches disables the pass. Submission wait indexing and span collection preserve the existing dependencies. No new normal launcher options. Windows build and GPU performance validation pending.
-
-## Preview 25 -- allocation-free range fast paths
-
-Single-range copy tracking avoids tree allocation, the reverse-pass map is reused for forward planning, joined ranges compact in place, and flights without closed ranges borrow their declared ranges during retirement. Copy ordering, ownership, fences, shader translation and cache fingerprint inputs are unchanged. No new launcher settings. GPU performance and Windows build require local validation.
-
-## Preview 26 -- copy planning and recording overhead
-
-Small disjoint batches use stack locations and indices; larger/conflicting batches retain the original planner and run boundaries. Copy destination and refresh-index maps use the existing pointer-key hasher, with one lookup per common non-conflicting insertion. Logical copy statistics accumulate while recording merged regions instead of rescanning the run; class totals still publish after submission. Input byte summation moves into planning, so compare combined plan and record CPU time rather than either alone. No changes to shader translation, cache keys, synchronization, GPU commands or launcher options. Windows build and controlled GPU tests pending.
-
-## Preview 27 — descriptor preparation / counted endpoints
-
-Keep the common single distinct endpoint of a watched buffer span inline instead of allocating a B-tree node; promote to the original counted tree when more than one distinct endpoint is observed. Duplicate counts, minimum and maximum endpoints, missing-key behavior and refresh iteration order are preserved. Reuse bounded CPU snapshot capacity after each heap pass, dropping all snapshot resource references immediately; sum bytes while collecting spans. No changes to shader translation, fingerprints, descriptor resolution, GPU commands, barriers, refresh frequency, or quality settings. The existing CI stability filter now also includes the draw tests and two new endpoint tests (65,536 deterministic randomized operations compared against the original B-tree). Core and launcher identify Preview 27; UI remains 3.0. Windows CI and representative GPU measurements are required before publishing. No FPS improvement has yet been established.
-
-## Preview 28 — native caption and flat copy plan
-
-The game's own Win32 window uses native Windows 11 DWM graphite caption, light text and cyan perimeter border, with the N_VICE name followed by the existing title and real once-per-second metrics. Native buttons, DPI, dragging, resize and Alt+Enter handling are retained. Unsupported DWM attributes are nonfatal; `N_VICE_NATIVE_CAPTION=0` restores the original caption and disables the theme on next launch. This is a native color treatment, not a pixel-exact custom title-bar mockup. No new renderer or dependencies beyond the existing Windows bindings. Copy planning uses one contiguous retained-index vector and run-cut offsets, reusing bounded CPU vector capacity per thread. Original indices, discard decisions, run boundaries, submission order and fences are preserved. Existing differential tests compare runs against the tree reference; a new test exercises reuse, empty and conflicting batches. No shader/cache changes. Preview 27 changes are retained pending matched A/B testing. Windows compilation and actual display/performance validation required; no FPS increase claimed.
+O repositório não inclui o jogo, saves ou DLLs externas do runtime. Consulte a [licença GPL-3.0-or-later](LICENSE) e os [créditos do projeto original](README.upstream.md).

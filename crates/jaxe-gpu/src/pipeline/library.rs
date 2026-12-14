@@ -37,39 +37,52 @@ fn enabled() -> bool {
 }
 fn state() -> &'static Mutex<State> { STATE.get_or_init(|| Mutex::new(State::default())) }
 fn valid_name(s: &str) -> bool { s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) }
-fn decode(bytes: &[u8]) -> Option<(BTreeSet<String>, Box<[u8]>)> {
-    if bytes.len() < 44 || bytes.len() > MAX_FILE || bytes.get(..8)? != TAG { return None; }
-    let count = u32::from_le_bytes(bytes.get(8..12)?.try_into().ok()?) as usize;
+fn decode(mut source: impl Read, length: usize) -> Option<(BTreeSet<String>, Box<[u8]>)> {
+    if !(45..=MAX_FILE).contains(&length) { return None; }
+    let mut header = [0u8; 12];
+    source.read_exact(&mut header).ok()?;
+    if &header[..8] != TAG { return None; }
+    let count = u32::from_le_bytes(header[8..].try_into().ok()?) as usize;
     if count > LIMIT { return None; }
-    let end = bytes.len().checked_sub(32)?;
-    if &blake3::hash(&bytes[..end]).as_bytes()[..] != &bytes[end..] { return None; }
-    let begin = 12 + count * 32;
-    let payload = bytes.get(begin..end)?;
-    if payload.is_empty() || payload.len() > MAX_BLOB { return None; }
+    let size = length.checked_sub(44 + count * 32)?;
+    if !(1..=MAX_BLOB).contains(&size) { return None; }
+    let mut index = vec![0u8; count*32];
+    source.read_exact(&mut index).ok()?;
     let mut names = BTreeSet::new();
-    for name in bytes.get(12..begin)?.chunks_exact(32) {
+    for name in index.chunks_exact(32) {
         let name = std::str::from_utf8(name).ok()?;
         if !valid_name(name) || !names.insert(name.to_owned()) { return None; }
     }
-    Some((names, payload.into()))
+    // The native library can hold this address until its own destruction.
+    let mut blob = vec![0u8; size].into_boxed_slice();
+    source.read_exact(&mut blob).ok()?;
+    let mut digest = [0u8; 32];
+    source.read_exact(&mut digest).ok()?;
+    if source.read(&mut [0u8; 1]).ok()? != 0 { return None; }
+    let mut hash = blake3::Hasher::new();
+    hash.update(&header).update(&index).update(&blob);
+    if hash.finalize().as_bytes() != &digest { return None; }
+    Some((names, blob))
 }
-fn encode(names: &BTreeSet<String>, blob: &[u8]) -> Option<Vec<u8>> {
-    if names.len() > LIMIT || blob.is_empty() || blob.len() > MAX_BLOB || !names.iter().all(|s| valid_name(s)) { return None; }
-    let mut out = Vec::with_capacity(44 + names.len()*32 + blob.len());
+fn prefix(names: &BTreeSet<String>, size: usize) -> Option<Vec<u8>> {
+    if names.len() > LIMIT || size == 0 || size > MAX_BLOB || !names.iter().all(|s| valid_name(s)) { return None; }
+    let mut out = Vec::with_capacity(12 + names.len()*32);
     out.extend_from_slice(TAG);
     out.extend_from_slice(&(names.len() as u32).to_le_bytes());
     for n in names { out.extend_from_slice(n.as_bytes()); }
-    out.extend_from_slice(blob);
-    let hash = blake3::hash(&out);
-    out.extend_from_slice(hash.as_bytes());
     Some(out)
+}
+fn encode(mut dest: impl Write, prefix: &[u8], blob: &[u8]) -> std::io::Result<()> {
+    let mut hash = blake3::Hasher::new();
+    hash.update(prefix).update(blob);
+    dest.write_all(prefix)?;
+    dest.write_all(blob)?;
+    dest.write_all(hash.finalize().as_bytes())
 }
 fn read(path: &Path) -> Option<(BTreeSet<String>, Box<[u8]>)> {
     let file = std::fs::File::open(path).ok()?;
-    if file.metadata().ok()?.len() > MAX_FILE as u64 { return None; }
-    let mut bytes = Vec::new();
-    file.take(MAX_FILE as u64 + 1).read_to_end(&mut bytes).ok()?;
-    decode(&bytes)
+    let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+    decode(file, len)
 }
 fn path(device: &ID3D12Device) -> Option<PathBuf> {
     let key = std::env::var("JAXE_OPT_DRIVER_KEY").ok()?;
@@ -153,12 +166,12 @@ pub(super) fn remember(device: &ID3D12Device, name: &str, pso: &ID3D12PipelineSt
     let _ = lib.pending.insert(name.to_owned(), (elapsed, pso.clone()));
     STATS[4].fetch_add(1, Relaxed);
 }
-fn publish(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn publish(path: &Path, prefix: &[u8], bytes: &[u8]) -> std::io::Result<()> {
     let parent = path.parent().ok_or_else(|| std::io::Error::other("library path has no parent"))?;
     std::fs::create_dir_all(parent)?;
     let temp = path.with_extension(format!("{}.tmp", std::process::id()));
     let mut file = std::fs::OpenOptions::new().create_new(true).write(true).open(&temp)?;
-    let result = file.write_all(bytes).and_then(|_| file.sync_all());
+    let result = encode(&mut file, prefix, bytes).and_then(|_| file.sync_all());
     drop(file);
     let result = result.and_then(|_| std::fs::rename(&temp, path));
     if result.is_err() { let _ = std::fs::remove_file(&temp); }
@@ -186,9 +199,9 @@ pub(super) fn save() {
     if size == 0 || size > MAX_BLOB { tracing::warn!(size, "N_VICE_MESH_LIBRARY_SAVE over limit; preserving previous file"); return; }
     let mut bytes = vec![0u8; size];
     if let Err(e) = unsafe { lib.native.Serialize(&mut bytes) } { tracing::warn!(error=%e, "N_VICE_MESH_LIBRARY_SAVE serialize failed"); return; }
-    if let Some(file) = encode(&lib.names, &bytes) {
-        match publish(&lib.path, &file) {
-            Ok(()) => { STATS[9].store(file.len() as u64, Relaxed); }
+    if let Some(index) = prefix(&lib.names, bytes.len()) {
+        match publish(&lib.path, &index, &bytes) {
+            Ok(()) => { STATS[9].store((index.len() + bytes.len() + 32) as u64, Relaxed); }
             Err(e) => tracing::warn!(error=%e, "N_VICE_MESH_LIBRARY_SAVE publish failed"),
         }
     }
@@ -204,7 +217,18 @@ mod tests {
     use super::*;
     #[test] fn envelope_roundtrip() {
         let names = BTreeSet::from(["0123456789abcdef0123456789abcdef".to_owned()]);
-        let bytes = encode(&names, b"library").unwrap();
+        let mut bytes = Vec::new();
+        let header = prefix(&names, 7).unwrap();
+        encode(&mut bytes, &header, b"library").unwrap();
+        let mut original = b"NVLIB001\x01\x00\x00\x000123456789abcdef0123456789abcdeflibrary".to_vec();
+        original.extend_from_slice(blake3::hash(&original).as_bytes());
+        assert_eq!(bytes, original);
+        let decode = |data: &[u8]| super::decode(data, data.len());
+        for i in 0..bytes.len() {
+            assert!(super::decode(&bytes[..i], bytes.len()).is_none());
+        }
+        assert!(super::decode(&bytes[..], bytes.len() - 1).is_none());
+        assert!(super::decode(&bytes[..], usize::MAX).is_none());
         let (got, payload) = decode(&bytes).unwrap();
         assert_eq!(got, names); assert_eq!(&*payload, b"library");
         let mut bad = bytes.clone(); bad[12] ^= 1; assert!(decode(&bad).is_none());
@@ -213,6 +237,6 @@ mod tests {
     #[test] fn strict_fallback() {
         assert!(retryable(0x80070057)); assert!(retryable(0x887e0001));
         assert!(!retryable(0x887a0005)); assert!(!retryable(0x8007000e));
-        assert!(encode(&BTreeSet::from(["invalid".to_owned()]), b"x").is_none());
+        assert!(prefix(&BTreeSet::from(["invalid".to_owned()]), 1).is_none());
     }
 }

@@ -44,7 +44,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $probe = @(& .\release\bin\N_VICE.exe opt-version)
           if ($LASTEXITCODE -ne 0) { throw 'Version probe failed' }
-          $versionLine = @($probe | Where-Object { $_ -match '^JAXE_OPT_VERSION=0\.6\.0-preview\.\d+$' })
+          $versionLine = @($probe | Where-Object { $_ -match '^JAXE_OPT_VERSION=0\.6\.0-preview\.\d+(?:\.\d+)?$' })
           if ($versionLine.Count -ne 1) { throw 'Unexpected version output' }
           $version = $versionLine[0].Split('=')[1]
           $launcher = Get-Content -LiteralPath release/N_VICE.ps1 -Raw

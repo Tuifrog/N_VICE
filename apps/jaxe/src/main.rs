@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
-const OPT_PATCH: &str = "0.6.0-preview.28";
+const OPT_PATCH: &str = "0.6.0-preview.76.2";
 
 #[derive(Parser)]
 #[command(
@@ -259,7 +259,7 @@ fn main() -> Result<()> {
                 println!("nothing to compile yet: the list of the game's pipelines is made while playing. Play once, then Compile Shaders makes them all ahead.");
                 std::process::exit(3);
             }
-            println!("done: {n} pipelines ready");
+            println!("precompile ended: {n} pipeline tasks submitted; see N_VICE_OFFLINE_COMPILE_SUMMARY for failures and remaining work");
             Ok(())
         }
         #[cfg(windows)]

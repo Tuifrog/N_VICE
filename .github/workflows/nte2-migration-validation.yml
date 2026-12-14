@@ -1,0 +1,35 @@
+name: NTE2 migration validation
+on:
+  push:
+    branches: [nvice-preview43-migration-wip]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  shader:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check Rust toolchain
+        shell: pwsh
+        run: |
+          rustc --version
+          cargo --version
+          if ($LASTEXITCODE -ne 0) { throw 'Cargo unavailable' }
+      - name: Test the shader translator and semantic audit
+        shell: pwsh
+        run: |
+          cargo test --locked -p jaxe-shader --lib --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Shader unit tests failed' }
+          cargo test --locked -p jaxe-shader --example nte2-audit --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Semantic audit tests failed' }
+      - name: Check integration with native runtime
+        shell: pwsh
+        run: |
+          cargo check --locked -p jaxe --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Native runtime integration failed' }

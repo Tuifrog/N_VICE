@@ -75,6 +75,8 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("gfx10/fields.rs"),
         include_str!("gfx10/mod.rs"),
         include_str!("gfx10/opcodes.rs"),
+        include_str!("gfx10/operation.rs"),
+        include_str!("gfx10/semantics.rs"),
         include_str!("gfx10/sp3.rs"),
         include_str!("io.rs"),
         include_str!("ir.rs"),

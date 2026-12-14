@@ -35,6 +35,36 @@ pub(crate) struct GraphicsState {
     samples: DXGI_SAMPLE_DESC,
 }
 
+// SAFETY: the only pointers here are PCSTRs into the owned CString
+// buffers in names. read() copies the bytes before publication. After
+// publication the state and its buffers are shared immutably through Arc.
+unsafe impl Send for GraphicsState {}
+// SAFETY: immutable reads only. Moving a CString never moves its buffer.
+unsafe impl Sync for GraphicsState {}
+
+impl GraphicsState {
+    // Do not compare pointers, structure padding or just the lookup hash.
+    // A non-canonical float must never merge two different states.
+    pub(super) fn equivalent(&self, other: &Self) -> bool {
+        let a = &self.rasterizer;
+        let b = &other.rasterizer;
+        self.blend == other.blend && self.sample_mask == other.sample_mask
+            && a == b && a.DepthBiasClamp.to_bits() == b.DepthBiasClamp.to_bits()
+            && a.SlopeScaledDepthBias.to_bits() == b.SlopeScaledDepthBias.to_bits()
+            && self.depth == other.depth && self.depth_bounds == other.depth_bounds
+            && self.strip_cut == other.strip_cut && self.topology == other.topology
+            && self.targets == other.targets && self.depth_format == other.depth_format
+            && self.samples == other.samples && self.names == other.names
+            && self.inputs.len() == other.inputs.len()
+            && self.inputs.iter().zip(&other.inputs).all(|(x,y)| {
+                x.SemanticIndex == y.SemanticIndex && x.Format == y.Format
+                    && x.InputSlot == y.InputSlot && x.AlignedByteOffset == y.AlignedByteOffset
+                    && x.InputSlotClass == y.InputSlotClass
+                    && x.InstanceDataStepRate == y.InstanceDataStepRate
+            })
+    }
+}
+
 impl Default for GraphicsState {
     fn default() -> Self {
         let target = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -781,6 +811,10 @@ impl HostPipeline {
             }
         };
         if compute.is_some() {
+            let name = super::blobs::name("compute", &root_blob, &[code_bytes(0)], "");
+            if super::blobs::skip_offline_compute(&name) {
+                return None;
+            }
             let root = materialize_root()?;
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -788,7 +822,6 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::blobs::name("compute", &root_blob, &[code_bytes(0)], "");
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
