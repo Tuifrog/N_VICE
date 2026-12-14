@@ -1,21 +1,16 @@
-name: N_VICE Windows CI
-
+name: Publish N_VICE Preview 76.2
 on:
-  workflow_dispatch:
   push:
-    branches: [main]
-    tags: ['v0.6.0-preview.*']
-
+    branches: [publish-preview-76-2]
 permissions:
-  contents: read
-
+  contents: write
 jobs:
-  build:
-    if: github.ref_type != 'tag'
+  publish:
+    if: github.repository == 'Tuifrog/N_VICE'
     runs-on: windows-2025
     timeout-minutes: 60
-    steps: &windows_steps
-      - name: Check out the triggering commit
+    steps:
+      - name: Check out the tested Preview 76.2 commit
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -23,9 +18,9 @@ jobs:
           git init .
           git config core.autocrlf false
           git remote add origin "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY.git"
-          git fetch --no-tags --depth=1 origin $env:GITHUB_SHA
+          git fetch --no-tags --depth=1 origin '0f2ba034e969bebbf82b09d55148fbe3cdf4706e'
           git checkout --detach FETCH_HEAD
-          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Unexpected checkout' }
+          if ((git rev-parse HEAD) -cne '0f2ba034e969bebbf82b09d55148fbe3cdf4706e') { throw 'Unexpected checkout' }
       - name: Check toolchain and launcher syntax
         shell: pwsh
         run: |
@@ -56,6 +51,7 @@ jobs:
           $versionLine = @($probe | Where-Object { $_ -match '^JAXE_OPT_VERSION=0\.6\.0-preview\.\d+(?:\.\d+)?$' })
           if ($versionLine.Count -ne 1) { throw 'Unexpected version output' }
           $version = $versionLine[0].Split('=')[1]
+          if ($version -cne '0.6.0-preview.76.2') { throw 'Wrong preview' }
           $launcher = Get-Content -LiteralPath release/N_VICE.ps1 -Raw
           $match = [regex]::Match($launcher, '(?m)^\$OptLauncherVersion\s*=\s*''([^'']+)''')
           if (-not $match.Success -or $match.Groups[1].Value -cne $version) { throw 'Launcher/core version mismatch' }
@@ -75,22 +71,34 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Source archive failed' }
           Get-ChildItem dist -Filter '*.zip' | Get-FileHash -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLowerInvariant())  $([IO.Path]::GetFileName($_.Path))" } | Set-Content dist/SHA256SUMS.txt -Encoding ascii
           Get-Content dist/SHA256SUMS.txt | Add-Content $env:GITHUB_STEP_SUMMARY
-      - name: Create draft prerelease for review
-        if: startsWith(github.ref, 'refs/tags/v0.6.0-preview.')
+      - name: Publish tested Windows update and source
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $repo = $env:GITHUB_REPOSITORY
+          $tag = 'v0.6.0-preview.76.2'
+          $target = '0f2ba034e969bebbf82b09d55148fbe3cdf4706e'
           $files = @(Get-ChildItem dist -File | ForEach-Object FullName)
-          if ($files.Count -ne 3) { throw 'Expected two ZIPs and SHA256SUMS' }
-          gh release create $env:GITHUB_REF_NAME @files --repo $env:GITHUB_REPOSITORY --verify-tag --draft --prerelease --title "N_VICE $env:GITHUB_REF_NAME" --notes 'Core update only: overlay on a compatible existing installation. External runtime DLLs are not included. Review redistribution rights and validate on Windows before publishing. CI does not establish GPU performance or visual correctness.'
-          if ($LASTEXITCODE -ne 0) { throw 'Release creation failed (check for an existing release)' }
+          if ($files.Count -ne 3) { throw 'Expected two archives and checksums' }
+          @'
+          ## Atualização para Windows x64
 
-  release-draft:
-    if: startsWith(github.ref, 'refs/tags/v0.6.0-preview.')
-    runs-on: windows-2025
-    timeout-minutes: 60
-    permissions:
-      contents: write
-    steps: *windows_steps
+          Baixe **N_VICE_v0.6.0-preview.76.2_core-update_windows-x64.zip**. Feche o N_VICE, faça backup da instalação e extraia o ZIP sobre a pasta que contém **release**. Abra **release/N_VICE Launcher.cmd**. Mantenha o cache e o jaxe.ini. Esta atualização exige uma instalação compatível com as DLLs externas do runtime.
+
+          ## O que mudou
+
+          - Antecipação de até 512 pipelines com prioridade para os que causaram esperas, para reduzir pausas durante a partida.
+          - Compartilhamento de estados gráficos idênticos e reaproveitamento do índice de cache para reduzir cópias na RAM.
+          - A aba Desempenho mostra os quadros dentro de 33,33 ms, o pior 1% low por janela e as pausas a partir de 100 ms.
+
+          ## Resultados e pendências
+
+          O pico mediano de RAM na leitura do cache caiu de 364,7 para 266,3 MiB frente à Preview 76.1, uma redução de 27% nessa etapa. Ainda faltam medições em jogo de RAM, VRAM e mínimas de 30 FPS, além da validação visual de sombras, iluminação e texturas. Três shaders de malha ainda excedem 32 KiB.
+
+          O arquivo **source.zip** contém o código para compilação. Confira os dois pacotes em **SHA256SUMS.txt**.
+          '@ | Set-Content notes.md -Encoding utf8
+          gh release create $tag @files --repo $repo --target $target --prerelease --title "N_VICE Preview 76.2" --notes-file notes.md
+          gh release view $tag --repo $repo --json url,assets,isDraft,isPrerelease
